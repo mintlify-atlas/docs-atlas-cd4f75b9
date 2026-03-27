@@ -1,0 +1,109 @@
+{
+  "projectType": "framework",
+  "projectName": "DOF-MESH",
+  "projectDescription": "Deterministic Observability Framework — a formal governance, Z3-verified, multi-agent AI mesh that routes tasks across 8+ LLM providers with cryptographic attestation and zero-LLM decision-making.",
+  "theme": "aspen",
+  "primaryColor": "#848c8e",
+  "lightColor": "#11161e",
+  "darkColor": "#cfd0d2",
+  "navigation": {
+    "tabs": [
+      {
+        "tab": "Documentation",
+        "groups": [
+          {
+            "group": "Get Started",
+            "pages": [
+              "introduction",
+              "installation",
+              "quickstart"
+            ]
+          },
+          {
+            "group": "Concepts",
+            "pages": [
+              "concepts/architecture",
+              "concepts/governance-layers",
+              "concepts/mesh-nodes",
+              "concepts/formal-verification"
+            ]
+          },
+          {
+            "group": "Guides",
+            "pages": [
+              "guides/running-the-mesh",
+              "guides/autonomous-operations",
+              "guides/security-configuration",
+              "guides/on-chain-attestations",
+              "guides/providers-and-agents"
+            ]
+          }
+        ]
+      },
+      {
+        "tab": "Reference",
+        "groups": [
+          {
+            "group": "CLI",
+            "pages": [
+              "reference/cli-overview",
+              "reference/cli-verify",
+              "reference/cli-prove",
+              "reference/cli-benchmark"
+            ]
+          },
+          {
+            "group": "Python API",
+            "pages": [
+              "reference/api-quick",
+              "reference/api-governance",
+              "reference/api-mesh-orchestrator",
+              "reference/api-z3-verifier"
+            ]
+          },
+          {
+            "group": "Configuration",
+            "pages": [
+              "reference/constitution-yaml",
+              "reference/llm-config",
+              "reference/mcp-servers"
+            ]
+          }
+        ]
+      }
+    ]
+  },
+  "keyFeatures": [
+    "7-layer deterministic governance (Constitution, AST, Supervisor, Adversarial, Memory, Z3, Oracle)",
+    "Z3 formal verification — 8 state invariants + 42 hierarchy patterns PROVEN",
+    "Multi-LLM mesh routing across 8 providers (Cerebras, DeepSeek, SambaNova, NVIDIA, GLM, Gemini, Groq, local)",
+    "On-chain attestations via DOFValidationRegistry on Avalanche C-Chain",
+    "O(√n) intelligent task routing with circuit breakers and auto-scaling",
+    "DLP, KMS (AES-256-GCM), E2E encryption (NaCl), and honeypot traps",
+    "9 specialized CrewAI agents with SOUL.md configurations",
+    "A2A Server (JSON-RPC + REST) for agent-to-agent interoperability",
+    "Published Python SDK (dof-sdk) on PyPI",
+    "MCP server exposing governance tools via JSON-RPC 2.0"
+  ],
+  "publicApiSurface": [
+    "dof verify <text>",
+    "dof verify-code <code>",
+    "dof check-facts <text>",
+    "dof prove",
+    "dof benchmark",
+    "dof privacy",
+    "dof health",
+    "dof verify-states",
+    "dof verify-hierarchy",
+    "dof regression-baseline / regression-check",
+    "from dof.quick import verify, verify_code, check_facts, prove, benchmark, privacy_benchmark, health",
+    "ConstitutionEnforcer.check(text)",
+    "ASTVerifier.verify(code)",
+    "Z3Verifier.verify_all()",
+    "MeshOrchestrator.orchestrate(task)",
+    "MeshOrchestrator.get_status()",
+    "NodeMesh.send_message(src, dst, content)",
+    "python -m dof mcp (MCP server)",
+    "python -m dof api (FastAPI REST server)"
+  ]
+}

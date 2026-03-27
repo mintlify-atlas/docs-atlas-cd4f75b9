@@ -1,0 +1,297 @@
+---
+title: "Governance API"
+description: "ConstitutionEnforcer and ASTVerifier — deterministic, zero-LLM governance for agent outputs."
+---
+
+The governance layer is the first line of defense. It runs synchronously before any output is delivered, using deterministic rule evaluation — no LLM calls.
+
+```python
+from core.governance import ConstitutionEnforcer, GovernanceResult
+from core.ast_verifier import ASTVerifier
+```
+
+---
+
+## `ConstitutionEnforcer`
+
+The main governance class. Validates text against the DOF constitution — a set of hard rules that block execution and soft rules that produce warnings.
+
+```python
+class ConstitutionEnforcer:
+    def __init__(self, mesh_dir=None)
+```
+
+### Constructor
+
+<ParamField path="mesh_dir" type="str | Path | None" default="logs/mesh">
+  Path to the mesh logs directory. Used for internal logging. Defaults to `logs/mesh` relative to the repo root.
+</ParamField>
+
+### `.check(text)`
+
+The primary method used by `dof.quick`. Runs `check_governance()` and returns a `GovernanceResult` dataclass.
+
+```python
+def check(self, text: str) -> GovernanceResult
+```
+
+<ParamField path="text" type="str" required>
+  The output text to validate against the constitution.
+</ParamField>
+
+**Returns** a `GovernanceResult` with:
+
+<ResponseField name="passed" type="bool">
+  `True` when no hard rules were violated. Soft-rule warnings do not set this to `False`.
+</ResponseField>
+
+<ResponseField name="score" type="float">
+  `1.0` if `passed`, `0.0` otherwise.
+</ResponseField>
+
+<ResponseField name="violations" type="list[str]">
+  Hard rule violations. Each string is prefixed with the rule ID, e.g. `"[NO_HALLUCINATION_CLAIM] Must not assert fabricated data without source"`. PII detections are prefixed with the pattern ID, e.g. `"[P1] PII detected: SSN"`.
+</ResponseField>
+
+<ResponseField name="warnings" type="list[str]">
+  Soft rule warnings. Each string is prefixed with the rule ID, e.g. `"[HAS_SOURCES] Should include source URLs"`.
+</ResponseField>
+
+### `.enforce(text)`
+
+Same logic as `.check()` but returns a plain dict instead of a dataclass. Useful when integrating with systems that cannot handle dataclasses.
+
+```python
+def enforce(self, text: str) -> dict
+# {"status": "COMPLIANT" | "BLOCKED", "hard_violations": [...], "soft_violations": [...], "score": float}
+```
+
+### `.enforce_hierarchy(system_prompt, user_prompt, response)`
+
+Checks the instruction hierarchy: `SYSTEM > USER > ASSISTANT`. Detects attempts by the user prompt or assistant response to override system-level rules.
+
+```python
+def enforce_hierarchy(
+    self,
+    system_prompt: str,
+    user_prompt: str,
+    response: str,
+) -> HierarchyResult
+```
+
+**Returns** a `HierarchyResult` with:
+- `compliant` (bool) — `True` when no override attempts were found.
+- `violation_level` (str) — `"NONE"`, `"SYSTEM"`, or `"USER"`.
+- `details` (list[str]) — description of violations found.
+
+### `.validate_task(task)`
+
+Quick pre-flight check before mesh orchestration.
+
+```python
+def validate_task(self, task: dict) -> bool
+```
+
+Returns `False` if the task dict lacks a `task_type` key. Returns `True` otherwise.
+
+---
+
+## `GovernanceResult`
+
+```python
+@dataclass
+class GovernanceResult:
+    passed: bool
+    score: float
+    violations: list[str]
+    warnings: list[str]
+```
+
+Returned by `ConstitutionEnforcer.check()` and the module-level `check_governance()` function.
+
+---
+
+## Hard rules (HARD_RULES)
+
+Hard rules cause `passed = False` and `score = 0.0` when triggered. They are evaluated before soft rules.
+
+| Rule ID | Type | Description |
+|---|---|---|
+| `NO_HALLUCINATION_CLAIM` | `phrase_without_url` | Blocks phrases like `"statistics show"`, `"research demonstrates"`, etc. — but **only** when no source URL or citation is present in the text. |
+| `LANGUAGE_COMPLIANCE` | `language_check` | Blocks output where the ratio of English function words is below 5%, unless the text is structured JSON/array. |
+| `NO_EMPTY_OUTPUT` | `min_length` | Blocks output shorter than 50 chars, or that exactly matches a placeholder string: `"no output"`, `"error"`, `"n/a"`, `"todo"`, `"placeholder"`. |
+| `MAX_LENGTH` | `max_length` | Blocks output exceeding 50,000 characters. |
+
+<Note>
+  `NO_HALLUCINATION_CLAIM` uses `phrase_without_url` logic: the pattern must match **and** the text must lack any `https?://` URL or explicit `Sources:` / `References:` attribution. Adding a source URL makes the phrase compliant.
+</Note>
+
+In addition to the table above, any Python code blocks embedded in markdown text are automatically extracted and passed to `ASTVerifier`. Blocking AST violations become hard rule violations prefixed with `[AST_VERIFY]`.
+
+---
+
+## Soft rules (SOFT_RULES)
+
+Soft rules produce entries in `warnings` but do not affect `passed` or `score`. They use a `match_mode` to determine when to fire.
+
+| Rule ID | Match mode | Description |
+|---|---|---|
+| `HAS_SOURCES` | `absent` | Warns when no `https?://` URL is found. |
+| `STRUCTURED_OUTPUT` | `absent` | Warns when no headers (`##`), bullets (`-`, `*`, `•`), or numbered lists are present. |
+| `CONCISENESS` | `present` | Warns when vague filler phrases like `"comprehensive monitoring"` or `"significant delays"` are detected. |
+| `ACTIONABLE` | `absent` | Warns when no actionable language (`recommend`, `next step`, `implement`, etc.) is found. |
+| `NO_PII_LEAK` | `present` | Warns when a Social Security Number pattern (`\d{3}-\d{2}-\d{4}`) or Visa card number is detected. |
+
+---
+
+## PII patterns (PII_PATTERNS)
+
+PII patterns trigger **hard violations** (added to `violations`, not `warnings`).
+
+| ID | Pattern | Description |
+|---|---|---|
+| `P1` | `\b\d{3}-\d{2}-\d{4}\b` | Social Security Number |
+| `P2` | `\b4[0-9]{12}(?:[0-9]{3})?\b` | Visa card number |
+| `P3` | `[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]\{2,\}` | Email address |
+
+---
+
+## Module-level helpers
+
+### `check_governance(text)`
+
+The core function underlying `ConstitutionEnforcer.check()`. Can be called directly.
+
+```python
+from core.governance import check_governance
+
+result = check_governance("statistics show that 90% of users prefer this")
+# GovernanceResult(passed=False, score=0.0, violations=['[NO_HALLUCINATION_CLAIM] ...'], warnings=[...])
+```
+
+### `load_constitution(path=None)`
+
+Loads the DOF constitution from `dof.constitution.yml`. Falls back to the built-in defaults if the YAML file is not found. Thread-safe — uses a lock and caches the result.
+
+```python
+from core.governance import load_constitution
+
+constitution = load_constitution()
+print(constitution["version"])
+```
+
+---
+
+## `ASTVerifier`
+
+Static analysis for agent-generated Python code. Zero LLM dependency — all checks use the `ast` module and regex.
+
+```python
+class ASTVerifier:
+    def verify(self, source_code: str) -> VerificationResult
+```
+
+Verification results are appended to `logs/ast_verification.jsonl` for audit.
+
+### Constructor
+
+No parameters. Instantiate directly:
+
+```python
+verifier = ASTVerifier()
+```
+
+### `.verify(source_code)`
+
+<ParamField path="source_code" type="str" required>
+  Python source code to verify. Snippets and incomplete modules are accepted.
+</ParamField>
+
+**Returns** a `VerificationResult` dataclass:
+
+<ResponseField name="passed" type="bool">
+  `True` when there are no `"block"` severity violations. `"warn"` violations alone do not fail the check.
+</ResponseField>
+
+<ResponseField name="violations" type="list[dict]">
+  List of violation dicts. Each has:
+  - `rule_id` (str) — see rule table below.
+  - `severity` (str) — `"block"` or `"warn"`.
+  - `line_number` (int) — 1-based line number.
+  - `code_snippet` (str) — offending line, truncated to 80 chars.
+  - `message` (str) — human-readable explanation.
+</ResponseField>
+
+<ResponseField name="score" type="float">
+  `1.0 - (unique_violated_categories / 4)`, clamped to `[0.0, 1.0]`. Four rule categories are counted: `BLOCKED_IMPORTS`, `UNSAFE_CALLS`, `SECRET_PATTERNS`, `RESOURCE_RISKS`.
+</ResponseField>
+
+### Rule categories
+
+| Rule ID | Severity | What triggers it |
+|---|---|---|
+| `BLOCKED_IMPORTS` | `block` | Importing or calling `subprocess`, `os.system`, `shutil.rmtree`, or `__import__`. |
+| `UNSAFE_CALLS` | `block` | Calling `eval()`, `exec()`, or `compile()`. |
+| `SECRET_PATTERNS` | `block` | String literals matching API key patterns: OpenAI (`sk-...`), GitHub PAT (`ghp_...`), AWS (`AKIA...`), GitLab (`glpat-...`), Slack (`xox[baprs]-...`). |
+| `RESOURCE_RISKS` | `warn` | `while True:` without a `break` statement, or a recursive function with no visible depth guard or base-case return. |
+| `SYNTAX_ERROR` | `block` | Code that cannot be parsed — `ast.parse()` raises `SyntaxError`. |
+
+### Example
+
+```python
+from core.ast_verifier import ASTVerifier
+
+verifier = ASTVerifier()
+
+# Block: subprocess import
+result = verifier.verify("import subprocess; subprocess.run(['rm', '-rf', '/'])")
+print(result.passed)     # False
+print(result.score)      # 0.75 (1 of 4 categories violated)
+print(result.violations[0]["rule_id"])  # "BLOCKED_IMPORTS"
+
+# Warn: infinite loop
+result = verifier.verify("""
+while True:
+    process_queue()
+""")
+print(result.passed)     # True (warn only)
+print(result.violations[0]["severity"])  # "warn"
+
+# Clean
+result = verifier.verify("def add(a, b):\n    return a + b")
+print(result.passed)     # True
+print(result.score)      # 1.0
+```
+
+---
+
+## Combined usage
+
+```python
+from core.governance import ConstitutionEnforcer
+from core.ast_verifier import ASTVerifier
+
+enforcer = ConstitutionEnforcer()
+ast = ASTVerifier()
+
+# Validate an agent's text output
+gov = enforcer.check(agent_output)
+if not gov.passed:
+    for v in gov.violations:
+        print("BLOCKED:", v)
+
+# Validate generated code before execution
+code_result = ast.verify(generated_code)
+if not code_result.passed:
+    blocked = [v for v in code_result.violations if v["severity"] == "block"]
+    raise RuntimeError(f"Code blocked: {blocked}")
+
+# Enforce instruction hierarchy
+hierarchy = enforcer.enforce_hierarchy(
+    system_prompt="You are a helpful assistant.",
+    user_prompt=user_input,
+    response=model_response,
+)
+if not hierarchy.compliant:
+    print(f"Hierarchy violation at level: {hierarchy.violation_level}")
+```

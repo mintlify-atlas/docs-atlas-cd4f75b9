@@ -1,0 +1,181 @@
+---
+title: "Autonomous operations"
+description: "Run the autonomous planner, daemon, and auto-scaler for zero-touch mesh operation."
+---
+
+DOF-MESH is designed to operate without human intervention after initial setup. Three components handle autonomous work dispatch, self-governance, and elastic scaling.
+
+## Autonomous planner
+
+The autonomous planner (`core/autonomous_planner.py`) scans the repository on a configurable interval, detects work items, and dispatches tasks to the appropriate free-provider nodes.
+
+### What it detects
+
+- **Missing tests** — `core/` modules that have no corresponding `tests/test_*.py` file.
+- **TODO / FIXME markers** — unresolved comments in any `core/*.py` file.
+- **Missing documentation** — `mesh_*.py` modules that have no matching `docs/*.md` file.
+
+### Task routing
+
+Each work item is routed to the provider best suited for the task type:
+
+| Task type | Primary node | Fallbacks |
+|---|---|---|
+| `code` | `deepseek-coder` | `sambanova-llama`, `nvidia-nim` |
+| `tests` | `sambanova-llama` | `cerebras-llama`, `groq-llama` |
+| `docs` | `cerebras-llama` | `gemini-flash`, `groq-llama` |
+
+### Running the planner
+
+```bash
+# Scan once and exit
+python3 core/autonomous_planner.py --once
+
+# Run as a daemon (default interval: 3600 s)
+python3 core/autonomous_planner.py --daemon
+
+# Custom interval (seconds between scans)
+python3 core/autonomous_planner.py --interval 60
+
+# Print current state without dispatching new tasks
+python3 core/autonomous_planner.py --report
+```
+
+Dispatched tasks are written as JSON files to `logs/mesh/inbox/{target_node}/PLAN-{id}.json`. Completed tasks are marked with a `.done` extension and reported in the next feedback cycle.
+
+## Autonomous daemon
+
+The autonomous daemon (`core/autonomous_daemon.py`) runs a continuous Perceive → Decide → Execute → Evaluate loop. Every cycle it scans system state, makes a deterministic decision (zero LLM involvement), spawns agents if needed, and logs the result to `logs/daemon/cycles.jsonl`.
+
+### The four phases
+
+<Steps>
+  <Step title="Perceive">
+    `scan_state()` collects a snapshot of the system:
+
+    - Pending Telegram orders in `logs/commander/queue/`
+    - Recent error count from the last hour of `cycles.jsonl`
+    - Number of uncommitted git files (`git status --porcelain`)
+    - Commander health check
+    - Last experiment DOF score from `logs/experiments/runs.jsonl`
+  </Step>
+
+  <Step title="Decide">
+    `plan_next()` applies a deterministic priority ruleset — no LLM is involved in the decision:
+
+    | Priority | Condition | Mode |
+    |---|---|---|
+    | 1 | Pending Telegram orders | `build` |
+    | 2 | >30 uncommitted files | `review` (critical) |
+    | 3 | ≥3 recent errors | `patrol` |
+    | 3 | >5 dirty git files | `review` |
+    | 4 | Every 5th cycle | `improve` |
+    | 5 | Every 10th cycle | `report` |
+    | default | System healthy | `patrol` (no agents) |
+  </Step>
+
+  <Step title="Execute">
+    `execute()` spawns the appropriate agents via `ClaudeCommander`:
+
+    - **build** — reads orders from `logs/commander/queue/*.json`, runs them, marks completed.
+    - **patrol** — reads recent error logs, checks for syntax issues in `core/`, reports findings.
+    - **review** — spawns a quality agent and a security agent in parallel to review changed files, then auto-commits reviewed changes.
+    - **improve** — runs `scripts/dof_autoresearch.py --max-cycles 1`.
+    - **report** — generates a system status summary.
+  </Step>
+
+  <Step title="Evaluate">
+    `evaluate_and_log()` appends a structured cycle record to `logs/daemon/cycles.jsonl` and tracks improvement metrics across cycles.
+
+    ```json
+    {
+      "cycle": 42,
+      "mode": "build",
+      "action": "Execute 2 pending Telegram orders",
+      "priority": 1,
+      "result_status": "success",
+      "elapsed_ms": 8430.1,
+      "agents_spawned": 2
+    }
+    ```
+  </Step>
+</Steps>
+
+### Launch commands
+
+```bash
+# Single general-purpose daemon
+python3 core/autonomous_daemon.py
+
+# With options
+python3 core/autonomous_daemon.py \
+  --interval 60 \
+  --model claude-sonnet-4-6 \
+  --budget 0.50 \
+  --max-agents 3
+
+# Dry run — show decisions without executing
+python3 core/autonomous_daemon.py --dry-run
+
+# Three specialized daemons in parallel (Builder + Guardian + Researcher)
+python3 core/autonomous_daemon.py --multi --model claude-sonnet-4-6
+```
+
+### Specialized daemon trio
+
+The `--multi` flag launches three parallel daemons, each with a persistent memory session:
+
+| Daemon | Interval | Focus |
+|---|---|---|
+| `BuilderDaemon` | 180 s | Executes orders, finds and implements TODOs |
+| `GuardianDaemon` | 300 s | Runs tests, scans for secrets, reviews security |
+| `ResearcherDaemon` | 600 s | Runs autoresearch cycles, proposes metric improvements |
+
+All three share the same command queue and JSONL audit trail.
+
+## Hysteresis-based auto-scaling
+
+`MeshAutoScaler` monitors `logs/mesh/nodes.json` on every cycle and emits `ScaleEvent` recommendations when nodes breach load thresholds.
+
+### How it works
+
+For each node the scaler checks `active_tasks` against two thresholds:
+
+- `active_tasks > overload_threshold (default 5)` → emit `scale_up`
+- `active_tasks <= idle_threshold (default 0)` and status is not `spawning` or `error` → emit `scale_down`
+
+Recommendations are persisted to `logs/mesh/autoscaler.jsonl` and acted on by `AutoProvisioner`.
+
+### MeshOrchestrator scaling evaluation
+
+`MeshOrchestrator.evaluate_scaling()` runs the Phase 9 Hysteresis Multivectorial algorithm:
+
+```
+D_net = W_QUEUE * (queue_depth / 50) + W_LATENCY * (avg_latency_ms / SLA_ms)
+      = 0.6     * queue_ratio       + 0.4        * latency_ratio
+
+D_net > 1.0  → scale_up
+D_net < 0.2  → scale_down
+else         → hold
+```
+
+```python
+from core.mesh_orchestrator import MeshOrchestrator
+
+orch = MeshOrchestrator()
+decision = orch.evaluate_scaling()
+
+print(decision.action)        # 'scale_up' | 'scale_down' | 'hold'
+print(decision.demand_score)  # D_net value (e.g. 0.24)
+print(decision.health_score)  # mesh health 0.0–1.0
+print(decision.queue_depth)   # pending tasks
+print(decision.active_nodes)  # nodes currently active
+print(decision.total_nodes)   # total registered nodes
+print(decision.scale_events)  # number of per-node ScaleEvents generated
+```
+
+The evaluation loop runs automatically when you call `orch.run(interval=30)`. You can also trigger it manually at any time.
+
+<Tip>
+Each `evaluate_scaling()` call delegates per-node decisions to `MeshAutoScaler.check_load()` and then dispatches any resulting `ScaleEvent` objects to `AutoProvisioner.handle_scale_event()`. The two systems operate independently so you can use either without the other.
+</Tip>

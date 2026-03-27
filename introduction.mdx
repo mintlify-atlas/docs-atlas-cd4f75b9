@@ -1,0 +1,57 @@
+---
+title: "Introduction"
+description: "What DOF-MESH is, why it exists, and who it's for."
+---
+
+## What is DOF-MESH?
+
+DOF-MESH (Deterministic Observability Framework) is an autonomous multi-LLM agent mesh that routes tasks across 8+ AI providers, enforces deterministic governance, and scales itself — at zero cloud cost during idle cycles.
+
+The core philosophy is **zero-LLM governance**: every decision the framework makes — detecting policy violations, verifying code safety, proving formal invariants — is computed deterministically using regex, AST analysis, and Z3 theorem proving. No second LLM is trusted to judge another LLM's output.
+
+## Who is it for?
+
+DOF-MESH is built for engineers who need to run multi-agent LLM systems with mathematically verifiable correctness guarantees. If you need to prove that your agents cannot violate a policy, cannot emit dangerous code, and cannot hallucinate past a defined threshold — DOF-MESH gives you those proofs.
+
+## Key metrics (v0.5.0)
+
+| Metric | Value |
+|--------|-------|
+| Core modules | **100** |
+| Tests | **3,115** |
+| Import errors | **0** |
+| AI providers | **8+** |
+| Security layers | **7** |
+| Formal Z3 proofs | **8/8 PROVEN** |
+| Security compliance | **100%** |
+
+## The 7 governance layers
+
+Every message and LLM output passes through a deterministic stack:
+
+1. **MeshGuardian** — base message validator
+2. **Icarus** — proactive threat hunter
+3. **Cerberus** — 3-headed guardian (syntax + semantics + policy)
+4. **SecurityHierarchy** — L0→L4 orchestrator
+5. **Governance / Constitution** — hard rules block; soft rules warn
+6. **AST Verifier** — static analysis of all embedded code blocks
+7. **Z3 Verifier** — formal proof of 8 state invariants and 42 hierarchy patterns
+
+## The SDK
+
+The framework is published on PyPI as `dof-sdk`. The `dof` CLI is included and exposes every governance operation as a command.
+
+<CardGroup cols={2}>
+  <Card title="Quickstart" icon="bolt" href="/quickstart">
+    Run your first governance check in under 2 minutes.
+  </Card>
+  <Card title="Installation" icon="download" href="/installation">
+    Install requirements and optional extras.
+  </Card>
+  <Card title="CLI Reference" icon="terminal" href="/reference/cli-overview">
+    Full reference for every `dof` command.
+  </Card>
+  <Card title="Python API" icon="code" href="/reference/api-quick">
+    Use `dof.quick` functions directly in your code.
+  </Card>
+</CardGroup>

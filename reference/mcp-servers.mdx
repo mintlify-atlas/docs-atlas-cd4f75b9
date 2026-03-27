@@ -1,0 +1,243 @@
+---
+title: "MCP servers"
+description: "External MCP servers, the DOF MCP server, REST API endpoints, and per-role MCP assignment."
+---
+
+DOF-MESH uses the Model Context Protocol (MCP) to extend agent capabilities with external tools. MCP servers are configured in `mcp_config.py` and assigned to agent roles via `ROLE_MCP_MAP`.
+
+## External MCP servers
+
+Four foundational servers are always available. They are transported over `stdio` using `npx`.
+
+<AccordionGroup>
+  <Accordion title="@modelcontextprotocol/server-filesystem — Filesystem access">
+    Provides read and write access to allowed directories. In DOF-MESH the default allowed directory is `output/`.
+
+    ```python
+    # mcp_config.py
+    "filesystem": {
+        "command": "npx",
+        "args": ["-y", "@modelcontextprotocol/server-filesystem"],
+        "needs_dir": True,  # output/ appended at build time
+        "description": "Leer/escribir archivos en directorios permitidos",
+    }
+    ```
+
+    Roles assigned: `code_architect`, `data_engineer`, `project_organizer`, `organizador_archivos`, `arquitecto`, `developer`, `devops`.
+  </Accordion>
+
+  <Accordion title="@pskill9/web-search — Web search without API key">
+    Google scraping without an API key. Used as a fallback when Serper and Tavily quotas are exhausted.
+
+    ```python
+    "web_search": {
+        "command": "npx",
+        "args": ["-y", "@pskill9/web-search"],
+        "description": "Búsqueda Google gratis (sin API key)",
+    }
+    ```
+  </Accordion>
+
+  <Accordion title="@anthropics/mcp-server-fetch — URL to markdown">
+    Fetches any URL and converts the response to markdown. Used by research and content roles.
+
+    ```python
+    "fetch": {
+        "command": "npx",
+        "args": ["-y", "@anthropics/mcp-server-fetch"],
+        "description": "Fetch URLs y conversión a markdown",
+    }
+    ```
+
+    Roles assigned: `code_architect`, `narrative_content`, `bizdev`, `developer`, `investigador`, `experto_ideacion`, `experto_metodologias`.
+  </Accordion>
+
+  <Accordion title="@anthropics/mcp-server-memory — Knowledge graph">
+    Persistent knowledge graph that complements ChromaDB. Survives across agent invocations within a session.
+
+    ```python
+    "memory": {
+        "command": "npx",
+        "args": ["-y", "@anthropics/mcp-server-memory"],
+        "description": "Knowledge graph persistente (complementa ChromaDB)",
+    }
+    ```
+  </Accordion>
+</AccordionGroup>
+
+## Additional MCP servers (Guardian-audited)
+
+Audit date: 26 March 2026. These servers passed the Guardian security protocol.
+
+| Key | Package | Description | Env var required |
+|-----|---------|-------------|------------------|
+| `context7` | `@upstash/context7-mcp` | Up-to-date library docs (CrewAI, ethers, Z3, …) | — |
+| `sequential_thinking` | `@modelcontextprotocol/server-sequential-thinking` | Step-by-step reasoning for complex decisions | — |
+| `playwright` | `@playwright/mcp --headless` | Browser automation: navigate, click, screenshot | — |
+| `evm` | `@mcpdotdirect/evm-mcp-server` | 60+ EVM chains: balances, contracts, transactions | — |
+| `tavily` | `tavily-mcp` | AI-optimised search + content extraction | `TAVILY_API_KEY` |
+| `brave_search` | `@brave/brave-search-mcp-server` | Brave web search (2K free/month) | `BRAVE_API_KEY` |
+| `supabase` | `@supabase/mcp-server-supabase` | Supabase DB, auth, storage, edge functions | `SUPABASE_ACCESS_TOKEN` |
+
+<Warning>
+  The `evm` server should never be connected to a primary wallet. Use a dedicated wallet with limited funds.
+</Warning>
+
+## Full `mcp_config.json`
+
+The `mcp_config.json` file registers the DOF governance server for MCP clients that use a JSON config (e.g. Claude Desktop):
+
+```json
+{
+  "mcpServers": {
+    "dof-governance": {
+      "command": "python3",
+      "args": ["mcp_server.py"],
+      "cwd": "."
+    }
+  }
+}
+```
+
+## DOF MCP server
+
+The DOF MCP server exposes governance, AST verification, metrics, and observability over **JSON-RPC 2.0 on stdio**.
+
+### Starting the server
+
+<CodeGroup>
+  ```bash Module invocation
+  python -m dof mcp
+  ```
+
+  ```bash Direct script
+  python3 mcp_server.py
+  ```
+
+  ```bash Via main.py CLI
+  python main.py
+  # select option 15 from the interactive menu
+  ```
+</CodeGroup>
+
+### Tools (10)
+
+| Tool | Description |
+|------|-------------|
+| `verify` | Run Constitution + AST + DataOracle on text |
+| `check_governance` | Apply hard and soft rules, return `GovernanceResult` |
+| `verify_ast` | Static analysis of a Python code snippet |
+| `get_metrics` | Return the 5 formal metrics (SS, PFI, RP, GCR, SSR) |
+| `create_attestation` | Issue an ERC-8004 governance certificate |
+| `verify_code` | AST verification on a code block |
+| `check_facts` | DataOracle fact-checking on a claim |
+| `prove` | Trigger Z3 formal verification |
+| `benchmark` | Run adversarial benchmark suite |
+| `health` | Return component status for all governance layers |
+
+### Resources (3)
+
+| Resource | Description |
+|----------|-------------|
+| `constitution` | Current `dof.constitution.yml` content |
+| `metrics` | Live metrics snapshot |
+| `attestation_registry` | List of all issued attestations |
+
+### Protocol
+
+- Transport: `stdio`
+- Protocol: JSON-RPC 2.0
+- Encoding: UTF-8
+
+## REST API
+
+The DOF REST API is a FastAPI server with 14 endpoints.
+
+```bash
+python -m dof api
+```
+
+### Endpoints
+
+| Method | Path | Description |
+|--------|------|-------------|
+| `GET` | `/health` | Component status for all 7 governance layers |
+| `POST` | `/verify` | Constitution + AST + DataOracle verification |
+| `POST` | `/governance/check` | Hard and soft rule evaluation |
+| `POST` | `/ast/verify` | Static analysis of generated code |
+| `GET` | `/metrics` | Current SS, PFI, RP, GCR, SSR values |
+| `POST` | `/attestation/create` | Create a new ERC-8004 attestation |
+| `GET` | `/attestation/registry` | All issued attestations |
+| `POST` | `/verify-code` | AST verification endpoint alias |
+| `POST` | `/check-facts` | DataOracle fact-checking |
+| `POST` | `/prove` | Z3 formal verification |
+| `POST` | `/benchmark` | Adversarial benchmark |
+| `GET` | `/version` | Framework version |
+| `GET` | `/constitution` | Serve `dof.constitution.yml` |
+| `GET` | `/.well-known/agent-card.json` | A2A agent card |
+
+## Per-role MCP assignment
+
+MCP servers are assigned to agent roles in `ROLE_MCP_MAP` inside `mcp_config.py`. The builder constructs `MCPServerStdio` instances at agent creation time.
+
+```python
+# mcp_config.py — ROLE_MCP_MAP (excerpt)
+ROLE_MCP_MAP = {
+    "code_architect":    ["filesystem", "fetch", "context7", "evm", "playwright"],
+    "research_analyst":  ["tavily", "brave_search", "context7", "fetch"],
+    "data_engineer":     ["filesystem", "supabase", "context7"],
+    "project_organizer": ["filesystem", "supabase"],
+    "narrative_content": ["brave_search", "fetch", "context7"],
+    "mvp_strategist":    ["sequential_thinking", "brave_search", "context7"],
+    "qa_reviewer":       ["playwright", "context7", "tavily"],
+    "verifier":          ["evm", "sequential_thinking", "tavily"],
+}
+```
+
+### Activating MCP for an agent
+
+```python
+from mcp_config import get_mcp_for_role
+
+# Returns list of MCPServerStdio instances for the given role
+mcp_servers = get_mcp_for_role("research_analyst")
+
+# Pass to create_agent (CrewAI)
+agent = create_agent(role="research_analyst", use_mcp=True)
+```
+
+`get_mcp_for_role()` accepts both Spanish role names from `config/agents.yaml` and English aliases defined in `ROLE_ALIASES`:
+
+```python
+# English aliases
+ROLE_ALIASES = {
+    "orchestrator": "lider_orquestador",
+    "architect":    "arquitecto",
+    "security":     "seguridad_informatica",
+    "researcher":   "investigador",
+    "quantum":      "experto_cuantico",
+    "multichain":   "experto_multichain",
+    ...
+}
+```
+
+## Adding a new MCP server
+
+1. Add an entry to `MCP_REGISTRY` in `mcp_config.py`:
+
+```python
+"my_server": {
+    "command": "npx",
+    "args": ["-y", "@myorg/my-mcp-server"],
+    "description": "What this server does",
+    "env": "MY_SERVER_API_KEY",   # optional — for inspection only
+},
+```
+
+2. Add it to the relevant roles in `ROLE_MCP_MAP`:
+
+```python
+"research_analyst": ["tavily", "brave_search", "context7", "fetch", "my_server"],
+```
+
+No other changes are required. `get_mcp_for_role()` reads both maps automatically.

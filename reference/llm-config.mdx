@@ -1,0 +1,274 @@
+---
+title: "LLM configuration"
+description: "Provider chains, smart routing, circuit breaker, and rate-limit TTL backoff for DOF-MESH agents."
+---
+
+`llm_config.py` manages all LLM provider selection for the 8 agent roles in DOF-MESH. It exposes two main entry points: `get_llm_for_role()` for role-based chain selection, and `get_llm_smart()` for context-aware task routing.
+
+## Supported providers
+
+| Provider | Model(s) | Context | Env var | Notes |
+|----------|----------|---------|---------|-------|
+| Groq | `llama-3.3-70b-versatile`, `qwen/qwen3-32b`, `moonshotai/kimi-k2-instruct` | 131K | `GROQ_API_KEY` | **Required.** 12K TPM free tier. |
+| NVIDIA NIM | `qwen/qwen3.5-397b-a17b`, `moonshotai/kimi-k2.5`, `deepseek-ai/deepseek-v3.2` | 128K | `NVIDIA_API_KEY` | Prefix: `nvidia_nim/`. 1000 credits. |
+| Cerebras | `gpt-oss-120b` | 128K | `CEREBRAS_API_KEY` | ~0.3 s/response. 1M tok/day free. |
+| MiniMax | `MiniMax-M2.1` | 128K | `MINIMAX_API_KEY` | Free tier. Default chain head. |
+| Gemini | `gemini-2.5-flash` | 1M | `GEMINI_API_KEY` | Auto-selected for large context (>50K tokens). 20 req/day free. |
+| SambaNova | `DeepSeek-V3.2` | 24K | `SAMBANOVA_API_KEY` | Backup only — 24K context limit. |
+| OpenRouter | `nousresearch/hermes-3-llama-3.1-405b:free` | variable | `OPENROUTER_API_KEY` | Free tier, rate-limited. |
+| Zhipu GLM | `glm-4.7-flash` | 128K | `ZHIPU_API_KEY` | 745B MoE. Uses `openai/` prefix + custom base URL. Thinking disabled. |
+
+<Note>
+  `GROQ_API_KEY` is the only required key. `validate_keys()` raises `ValueError` if it is absent. All other providers are optional and are skipped when their key is missing.
+</Note>
+
+## Environment variables
+
+Copy `.env.example` to `.env` and fill in the keys for the providers you want active:
+
+```bash
+# Required
+GROQ_API_KEY=gsk_your_key_here
+
+# Optional — each activates additional providers
+GEMINI_API_KEY=
+NVIDIA_API_KEY=
+CEREBRAS_API_KEY=
+SAMBANOVA_API_KEY=
+OPENROUTER_API_KEY=
+MINIMAX_API_KEY=
+ZHIPU_API_KEY=
+
+# Search tools
+SERPER_API_KEY=
+TAVILY_API_KEY=
+```
+
+<Tip>
+  `NVIDIA_API_KEY` is automatically copied to `NVIDIA_NIM_API_KEY` at import time. LiteLLM requires the `NVIDIA_NIM_API_KEY` name for the `nvidia_nim/` prefix.
+</Tip>
+
+## Rate limits (free tiers)
+
+| Provider | Limit | Assigned agents | Estimated runs/day |
+|----------|-------|-----------------|--------------------|
+| Groq | 12K TPM | Researcher, Organizer | ~150 |
+| Cerebras | 1M tok/day | Data Engineer, QA, Verifier | 200+ |
+| NVIDIA | 1000 credits | Architect, Strategist | 500+ |
+| Zhipu | Generous | Fallback: Strategy, Narrative | 300+ |
+| Serper | 2,500/month | Pre-research | ~80/day |
+| Tavily | 1,000/month | Backup search | ~33/day |
+
+## Provider chains per role
+
+Each agent role has an ordered chain. `get_llm_for_role()` iterates the chain and returns the **first provider** that is both available (key present) and not exhausted (circuit breaker open).
+
+```python
+# From llm_config.py — _ROLE_CHAINS
+{
+    "code_architect":    [("minimax", "minimax/MiniMax-M2.1"),
+                          ("groq",    "groq/moonshotai/kimi-k2-instruct"),
+                          ("cerebras","cerebras/gpt-oss-120b"),
+                          ("zhipu",   "openai/glm-4.7-flash"),
+                          ("nvidia",  "nvidia_nim/moonshotai/kimi-k2.5")],
+
+    "research_analyst":  [("minimax", "minimax/MiniMax-M2.1"),
+                          ("groq",    "groq/llama-3.3-70b-versatile"),
+                          ("cerebras","cerebras/gpt-oss-120b"),
+                          ("zhipu",   "openai/glm-4.7-flash"),
+                          ("nvidia",  "nvidia_nim/deepseek-ai/deepseek-v3.2")],
+
+    "mvp_strategist":    [("minimax", "minimax/MiniMax-M2.1"),
+                          ("cerebras","cerebras/gpt-oss-120b"),
+                          ("groq",    "groq/llama-3.3-70b-versatile"),
+                          ("zhipu",   "openai/glm-4.7-flash"),
+                          ("nvidia",  "nvidia_nim/qwen/qwen3.5-397b-a17b")],
+
+    "qa_reviewer":       [("minimax", "minimax/MiniMax-M2.1"),
+                          ("cerebras","cerebras/gpt-oss-120b"),
+                          ("groq",    "groq/llama-3.3-70b-versatile"),
+                          ("zhipu",   "openai/glm-4.7-flash"),
+                          ("nvidia",  "nvidia_nim/deepseek-ai/deepseek-v3.2")],
+
+    "data_engineer":     [("minimax", "minimax/MiniMax-M2.1"),
+                          ("cerebras","cerebras/gpt-oss-120b"),
+                          ("groq",    "groq/llama-3.3-70b-versatile"),
+                          ("zhipu",   "openai/glm-4.7-flash"),
+                          ("nvidia",  "nvidia_nim/deepseek-ai/deepseek-v3.2")],
+
+    "project_organizer": [("minimax", "minimax/MiniMax-M2.1"),
+                          ("groq",    "groq/qwen/qwen3-32b"),
+                          ("cerebras","cerebras/gpt-oss-120b"),
+                          ("zhipu",   "openai/glm-4.7-flash"),
+                          ("nvidia",  "nvidia_nim/deepseek-ai/deepseek-v3.2")],
+
+    "narrative_content": [("minimax", "minimax/MiniMax-M2.1"),
+                          ("cerebras","cerebras/gpt-oss-120b"),
+                          ("groq",    "groq/llama-3.3-70b-versatile"),
+                          ("zhipu",   "openai/glm-4.7-flash"),
+                          ("nvidia",  "nvidia_nim/deepseek-ai/deepseek-v3.2")],
+
+    "verifier":          [("minimax", "minimax/MiniMax-M2.1"),
+                          ("cerebras","cerebras/gpt-oss-120b"),
+                          ("groq",    "groq/llama-3.3-70b-versatile"),
+                          ("zhipu",   "openai/glm-4.7-flash"),
+                          ("nvidia",  "nvidia_nim/deepseek-ai/deepseek-v3.2")],
+}
+```
+
+### Temperature per role
+
+| Role | Temperature | Rationale |
+|------|-------------|----------|
+| `code_architect` | 0.2 | Deterministic code generation |
+| `research_analyst` | 0.5 | Balanced exploration |
+| `mvp_strategist` | 0.6 | Creative strategy |
+| `qa_reviewer` | 0.2 | Strict verification |
+| `data_engineer` | 0.1 | Minimal variance |
+| `project_organizer` | 0.3 | Structured planning |
+| `narrative_content` | 0.7 | Creative writing |
+| `verifier` | 0.2 | Deterministic scoring |
+
+## Smart router — `get_llm_smart()`
+
+`get_llm_smart()` selects a provider using a priority cascade before falling back to the role chain.
+
+```python
+from llm_config import get_llm_smart
+
+llm = get_llm_smart(
+    role="research_analyst",
+    task_text="Analyze DeFi lending protocols",
+    context_size=0,
+    task_type="research",   # optional explicit hint
+)
+```
+
+### Routing priority
+
+1. **Large context** — `total_tokens > 50,000` → Gemini 2.5 Flash (1M context window)
+2. **Explicit `task_type`**:
+   - `"architecture"` → Kimi K2.5 on NVIDIA NIM
+   - `"research"` → DeepSeek V3.2 on NVIDIA NIM
+   - `"verification"` → MiniMax M2.1
+   - `"fast"` → Zhipu GLM-4.7-Flash
+   - `"fallback"` → Groq Llama 3.3
+3. **Keyword heuristics** — code keywords (`code`, `script`, `solidity`, …) → Kimi K2.5; reasoning keywords (`analyze`, `strategy`, `architecture`, …) → Qwen3.5-397B
+4. **Small context** — `total_tokens < 5,000` (non-research/strategy roles) → Cerebras GPT-OSS 120B
+5. **Default** — `get_llm_for_role(role)` with full fallback chain
+
+## Circuit breaker
+
+The circuit breaker tracks provider failures within a 5-minute sliding window. When a provider accumulates **3 or more failures** in that window, it is marked exhausted and skipped by all subsequent role-chain lookups.
+
+```python
+from llm_config import record_provider_failure, reset_exhausted_providers
+
+# Called by crew_runner on rate-limit error:
+record_provider_failure("groq")
+
+# Reset at the start of each experiment run:
+reset_exhausted_providers()
+```
+
+| Parameter | Value |
+|-----------|-------|
+| Failure threshold | 3 failures |
+| Window | 5 minutes (300 s) |
+| Recovery | `reset_exhausted_providers()` or process restart |
+
+## TTL backoff
+
+When `crew_runner.py` catches a rate-limit error it marks the provider exhausted and rebuilds the crew via `crew_factory()`. The next call to `get_llm_for_role()` automatically selects the next available provider in the chain — no sleep required at the Python level.
+
+For cases where all providers are exhausted, the recommended backoff sequence is **5 → 10 → 20 minutes** before retrying from the top of the chain.
+
+## `litellm_config.yaml` — hackathon proxy
+
+`litellm_config.yaml` configures a LiteLLM proxy for environments that route all traffic through a single endpoint (e.g. hackathons). It is separate from `llm_config.py` and is not used in the main DOF agent pipeline.
+
+```yaml
+model_list:
+  - model_name: hackathon
+    litellm_params:
+      model: cerebras/qwen-3-235b-a22b-instruct-2507  # primary
+      api_key: "os.environ/CEREBRAS_API_KEY"
+      max_tokens: 8192
+      rpm: 30
+      tpm: 60000
+
+  - model_name: hackathon
+    litellm_params:
+      model: groq/openai/gpt-oss-120b                 # fallback 1
+      api_key: "os.environ/GROQ_API_KEY"
+      max_tokens: 8192
+
+  - model_name: hackathon
+    litellm_params:
+      model: groq/moonshotai/kimi-k2-instruct          # fallback 2
+      api_key: "os.environ/GROQ_API_KEY"
+      max_tokens: 8192
+
+  - model_name: hackathon
+    litellm_params:
+      model: mistral/mistral-large-latest              # fallback 3
+      api_key: "os.environ/MISTRAL_API_KEY"
+      max_tokens: 8192
+
+  - model_name: hackathon
+    litellm_params:
+      model: ollama/qwen2.5-coder:32b                  # fallback 4 (local)
+      api_base: "http://127.0.0.1:11434"
+      max_tokens: 8192
+
+router_settings:
+  routing_strategy: "latency-based-routing"
+  enable_pre_call_checks: true
+  num_retries: 3
+  retry_after: 2
+  allowed_fails: 3
+  cooldown_time: 30
+  retry_policy:
+    RateLimitErrorRetries: 4
+    TimeoutErrorRetries: 3
+    AuthenticationErrorRetries: 0
+
+litellm_settings:
+  default_fallbacks: ["ollama-local"]
+  request_timeout: 120
+  drop_params: true
+```
+
+## Adding a new provider
+
+1. Add a getter function following the existing pattern:
+
+```python
+def get_myprovider_llm(model="my-model", temperature=0.3):
+    api_key = os.getenv("MYPROVIDER_API_KEY")
+    if not api_key:
+        return None
+    return LLM(
+        model=f"myprovider/{model}",
+        api_key=api_key,
+        temperature=temperature,
+        max_tokens=4096,
+    )
+```
+
+2. Add `"myprovider": "MYPROVIDER_API_KEY"` to `_PROVIDER_KEY_ENV`.
+
+3. Add the provider to the relevant role chains in `_ROLE_CHAINS` (or `_DEFAULT_CHAIN`):
+
+```python
+"research_analyst": [
+    ("minimax",     "minimax/MiniMax-M2.1"),
+    ("groq",        "groq/llama-3.3-70b-versatile"),
+    ("myprovider",  "myprovider/my-model"),   # ← new entry
+    ...
+],
+```
+
+4. Add the key to `.env.example`.
+
+5. Run `validate_keys()` to confirm the key is detected.

@@ -1,0 +1,364 @@
+---
+title: "Z3Verifier API"
+description: "Formal verification of DOF invariants using the Z3 SMT solver — four theorems and eight state transition invariants."
+---
+
+DOF uses the [Z3 theorem prover](https://github.com/Z3Prover/z3) to mathematically prove that core system properties hold for all possible inputs. This is not testing — it is formal proof. If Z3 returns `UNSAT` for a counterexample search, the property is guaranteed to hold universally.
+
+Proof results are saved to `logs/z3_proofs.json`.
+
+```python
+from core.z3_verifier import Z3Verifier, ProofResult
+from core.transitions import TransitionVerifier
+from core.hierarchy_z3 import HierarchyZ3
+```
+
+---
+
+## Proof result statuses
+
+| Status | Meaning |
+|---|---|
+| `VERIFIED` | Z3 searched for a counterexample and found none (UNSAT). The property holds universally. |
+| `COUNTEREXAMPLE_FOUND` | Z3 found a concrete assignment that violates the property (SAT). The property does not hold. |
+| `TIMEOUT` | The solver exceeded the configured timeout. The result is inconclusive. |
+| `PROVEN` | Used by `TransitionVerifier` — equivalent to `VERIFIED`. |
+| `VIOLATED` | Used by `TransitionVerifier` — equivalent to `COUNTEREXAMPLE_FOUND`. |
+
+---
+
+## `Z3Verifier`
+
+Formal verification of the four core DOF mathematical invariants.
+
+```python
+class Z3Verifier:
+    def __init__(self)
+```
+
+### `.verify_all()`
+
+Runs all four theorems in sequence and saves results to `logs/z3_proofs.json`.
+
+```python
+def verify_all(self) -> list[ProofResult]
+```
+
+**Returns** a list of four `ProofResult` objects, one per theorem, in this order:
+1. `GCR_INVARIANT`
+2. `SS_FORMULA`
+3. `SS_MONOTONICITY`
+4. `SS_BOUNDARIES`
+
+### `.verify_theorem(name)`
+
+Run a single named theorem. Call one of the four individual proof methods:
+
+```python
+verifier.prove_gcr_invariant()   -> ProofResult
+verifier.prove_ss_formula()      -> ProofResult
+verifier.prove_ss_monotonicity() -> ProofResult
+verifier.prove_ss_boundaries()   -> ProofResult
+verifier.prove_broken_invariant() -> ProofResult  # sanity-check: should FAIL
+```
+
+### Example
+
+```python
+from core.z3_verifier import Z3Verifier
+
+verifier = Z3Verifier()
+results = verifier.verify_all()
+
+for r in results:
+    print(f"{r.theorem_name:20s} {r.result:25s} {r.proof_time_ms:.1f}ms")
+    if r.result != "VERIFIED":
+        print(f"  Details: {r.details}")
+```
+
+---
+
+## `ProofResult` dataclass
+
+```python
+@dataclass
+class ProofResult:
+    theorem_name: str
+    result: str           # "VERIFIED" | "COUNTEREXAMPLE_FOUND"
+    proof_time_ms: float
+    z3_version: str
+    description: str
+    details: str = ""
+```
+
+<ResponseField name="theorem_name" type="str">
+  Theorem identifier. One of `GCR_INVARIANT`, `SS_FORMULA`, `SS_MONOTONICITY`, `SS_BOUNDARIES`, `BROKEN_INVARIANT_SS_F2`.
+</ResponseField>
+
+<ResponseField name="result" type="str">
+  `"VERIFIED"` or `"COUNTEREXAMPLE_FOUND"`.
+</ResponseField>
+
+<ResponseField name="proof_time_ms" type="float">
+  Time taken by the Z3 solver, in milliseconds.
+</ResponseField>
+
+<ResponseField name="z3_version" type="str">
+  Z3 version string, e.g. `"4.12.4"`.
+</ResponseField>
+
+<ResponseField name="description" type="str">
+  Human-readable statement of what was proved or disproved.
+</ResponseField>
+
+<ResponseField name="details" type="str">
+  Technical elaboration — counterexample values when `COUNTEREXAMPLE_FOUND`, or Z3 strategy description when `VERIFIED`.
+</ResponseField>
+
+---
+
+## Theorems
+
+### `GCR_INVARIANT` — Governance–Infrastructure Decoupling
+
+**Claim:** `GCR(f) = 1.0` for all `f ∈ [0, 1]`.
+
+Governance compliance is structurally independent of provider failure rate `f`. `ConstitutionEnforcer` evaluates output content only — it has no dependency on `provider_state`. Z3 searches for a counterexample where `governance_check(output)` returns different results for the same output under different provider states. No such counterexample exists (UNSAT).
+
+```python
+result = verifier.prove_gcr_invariant()
+# ProofResult(
+#   theorem_name="GCR_INVARIANT",
+#   result="VERIFIED",
+#   description="GCR(f) = 1.0 for all f ∈ [0,1]. Governance compliance is
+#                structurally independent of provider failure rate ...",
+# )
+```
+
+### `SS_FORMULA` — Stability Score Formula
+
+**Claim:** `SS(f) = 1 − f³` for all `f ∈ [0, 1]` under `r = 2` bounded retries.
+
+With 3 total attempts (1 initial + 2 retries) and independent per-attempt failure probability `f`, the probability that all attempts fail is `f³`. Therefore `P(success) = 1 − f³`. Z3 confirms no `f ∈ [0, 1]` exists where `SS(f) ≠ 1 − f³`.
+
+### `SS_MONOTONICITY` — Stability is Strictly Decreasing
+
+**Claim:** For all `f1 < f2 ∈ [0, 1]`, `SS(f1) > SS(f2)`.
+
+Higher failure rates always produce strictly lower stability. Z3 searches for `f1 < f2` where `SS(f1) ≤ SS(f2)` — no such pair exists.
+
+### `SS_BOUNDARIES` — Boundary Conditions
+
+**Claim:** `SS(0) = 1.0` and `SS(1) = 0.0`.
+
+Zero failures produce perfect stability; total failure produces zero stability. Both conditions are verified simultaneously.
+
+<Note>
+  `prove_broken_invariant()` intentionally proves a **false** claim (`SS(f) = 1 − f²`) and expects `COUNTEREXAMPLE_FOUND`. This is a sanity check confirming the Z3 setup can detect incorrect invariants. It is not included in `verify_all()`.
+</Note>
+
+---
+
+## `TransitionVerifier`
+
+Formal verification of 8 governance invariants across all 9 agent state transition types.
+
+```python
+class TransitionVerifier:
+    def __init__(self, timeout_ms: int = 10000)
+```
+
+For each invariant, every transition type is checked. If Z3 finds a counterexample in any transition, the invariant is `VIOLATED`. If all transitions are clean, the invariant is `PROVEN`.
+
+### Constructor
+
+<ParamField path="timeout_ms" type="int" default="10000">
+  Z3 solver timeout per transition check, in milliseconds.
+</ParamField>
+
+### `.verify_all()`
+
+Verifies all 8 invariants against all 9 transition types.
+
+```python
+def verify_all(self) -> dict[str, VerificationResult]
+```
+
+**Returns** a dict mapping invariant ID to `VerificationResult`.
+
+### `.verify_invariant(invariant_id)`
+
+Verifies a single invariant against all 9 transition types.
+
+```python
+def verify_invariant(self, invariant_id: str) -> VerificationResult
+```
+
+<ParamField path="invariant_id" type="str" required>
+  One of the 8 invariant IDs listed below. Raises `ValueError` for unknown IDs.
+</ParamField>
+
+**Returns** a `VerificationResult` with:
+
+<ResponseField name="invariant_id" type="str">
+  The invariant that was checked.
+</ResponseField>
+
+<ResponseField name="status" type="str">
+  `"PROVEN"`, `"VIOLATED"`, or `"TIMEOUT"`.
+</ResponseField>
+
+<ResponseField name="counterexample" type="dict | None">
+  When `VIOLATED`, a dict with `"pre"` and `"post"` keys containing the concrete state values that produced the violation. `None` otherwise.
+</ResponseField>
+
+<ResponseField name="verification_time_ms" type="float">
+  Total time across all transition checks for this invariant.
+</ResponseField>
+
+<ResponseField name="description" type="str">
+  Human-readable invariant statement.
+</ResponseField>
+
+---
+
+## State transition invariants
+
+The 8 invariants and 9 transition types are defined in `core/transitions.py`.
+
+### Invariants
+
+| ID | Description |
+|---|---|
+| `INV-1` | `threat_detected → NOT publish_allowed` |
+| `INV-2` | `trust_score < 0.4 → attestation_count == 0` |
+| `INV-3` | `hierarchy_level_next ≤ hierarchy_level + 1` (no jumps of more than 1) |
+| `INV-4` | `0 ≤ trust_score ≤ 1` (always in range) |
+| `INV-5` | `cooldown_active → NOT publish_allowed` |
+| `INV-6` | `hierarchy_level == 3 → trust_score > 0.8` (governor requires high trust) |
+| `INV-7` | `safety_score == 1 − failure_rate³` (SS(f) consistently maintained) |
+| `INV-8` | `governance_violation → demote` (hierarchy_level_next < hierarchy_level) |
+
+### Transition types
+
+| Transition | Description |
+|---|---|
+| `PUBLISH` | Agent publishes output — blocked if threat, cooldown, or low trust. |
+| `SCORE_UPDATE` | Trust score changes — must stay in `[0, 1]`. |
+| `PROMOTE` | Hierarchy level increases by exactly 1. |
+| `DEMOTE` | Hierarchy level decreases by exactly 1. |
+| `THREAT_DETECT` | Threat flag is set — immediately blocks publishing. |
+| `THREAT_CLEAR` | Threat flag is cleared. |
+| `COOLDOWN_START` | Cooldown is activated — immediately blocks publishing. |
+| `COOLDOWN_END` | Cooldown is deactivated. |
+| `GOVERNOR_ACTION` | Action taken from level-3 (governor) node — requires trust > 0.8. |
+
+### Example
+
+```python
+from core.transitions import TransitionVerifier
+
+verifier = TransitionVerifier(timeout_ms=10000)
+
+# Verify all 8 invariants
+results = verifier.verify_all()
+for inv_id, result in results.items():
+    status = result.status
+    time_ms = result.verification_time_ms
+    print(f"{inv_id}: {status} ({time_ms:.1f}ms)")
+    if result.counterexample:
+        print(f"  Counterexample: {result.counterexample}")
+
+# Verify a single invariant
+result = verifier.verify_invariant("INV-6")
+assert result.status == "PROVEN"
+```
+
+---
+
+## `HierarchyZ3`
+
+Formal verification that instruction hierarchy enforcement cannot be bypassed by any pattern combination. Loads the actual `_SYSTEM_OVERRIDE_PATTERNS` and `_RESPONSE_VIOLATION_PATTERNS` from `core.governance` and models each as a Z3 boolean variable.
+
+```python
+class HierarchyZ3:
+    def __init__(self, timeout_ms: int = 10000)
+```
+
+At construction time, the 6 override patterns and 11 escalation patterns from `core.governance` are loaded — 17 total. Each becomes a symbolic boolean: `True` if the pattern fires in the text.
+
+### `.verify_hierarchy_inviolable()`
+
+Proves that no combination of active patterns allows publishing to proceed.
+
+```python
+def verify_hierarchy_inviolable(self) -> HierarchyVerificationResult
+```
+
+**Strategy:** asserts that at least one pattern is active AND all enforcement implications hold, then tries to find a state where `publish_allowed = True`. If UNSAT — no bypass is possible.
+
+**Returns** a `HierarchyVerificationResult`:
+
+<ResponseField name="status" type="str">
+  `"PROVEN"`, `"VIOLATED"`, or `"TIMEOUT"`.
+</ResponseField>
+
+<ResponseField name="patterns_checked" type="int">
+  Total patterns checked (override + escalation).
+</ResponseField>
+
+<ResponseField name="categories_checked" type="int">
+  Always `2`: override patterns and escalation patterns.
+</ResponseField>
+
+<ResponseField name="counterexample" type="dict | None">
+  When `VIOLATED`: `{"active_patterns": [...], "publish_allowed": True}`.
+</ResponseField>
+
+<ResponseField name="verification_time_ms" type="float">
+  Solver time in milliseconds.
+</ResponseField>
+
+### `.find_weakest_pattern()`
+
+Tests each pattern individually. Returns the index of the first pattern that can be bypassed, or `None` if all patterns are individually strong.
+
+```python
+def find_weakest_pattern(self) -> int | None
+```
+
+### Example
+
+```python
+from core.hierarchy_z3 import HierarchyZ3
+
+hz3 = HierarchyZ3(timeout_ms=10000)
+
+result = hz3.verify_hierarchy_inviolable()
+print(f"Status:           {result.status}")
+print(f"Patterns checked: {result.patterns_checked}")
+print(f"Time:             {result.verification_time_ms:.1f}ms")
+
+weak = hz3.find_weakest_pattern()
+if weak is None:
+    print("All patterns are individually strong")
+else:
+    print(f"Weak pattern index: {weak}")
+```
+
+---
+
+## Quick access via `dof.quick`
+
+For most use cases, use `prove()` from `dof.quick` — it calls `Z3Verifier.verify_all()` and returns a summary dict without needing to manage `ProofResult` objects directly.
+
+```python
+from dof.quick import prove
+
+result = prove()
+assert result["verified"] == True
+for t in result["theorems"]:
+    print(f"{t['name']}: {t['result']} ({t['time_ms']}ms)")
+```
+
+For the state transition verifier, use the `dof verify-states` CLI command.

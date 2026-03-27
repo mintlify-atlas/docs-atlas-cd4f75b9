@@ -1,0 +1,193 @@
+---
+title: "On-chain attestations"
+description: "Publish governance proofs to the DOFValidationRegistry on Avalanche C-Chain."
+---
+
+Every DOF-MESH execution that passes all governance checks can be attested on-chain. Attestations are ERC-8004 certificates anchored to the `DOFValidationRegistry` smart contract on Avalanche C-Chain mainnet.
+
+## Contract details
+
+<Note>
+**DOFValidationRegistry**
+
+- **Address:** `0x88f6043B091055Bbd896Fc8D2c6234A47C02C052`
+- **Chain:** Avalanche C-Chain mainnet
+- **Chain ID:** `43114`
+- **Deployer:** `0xB529f4f99ab244cfa7a48596Bf165CAc5B317929`
+- **Explorer:** [snowtrace.io](https://snowtrace.io/address/0x88f6043B091055Bbd896Fc8D2c6234A47C02C052)
+- **Current attestations:** 21 on-chain
+</Note>
+
+## How attestations work
+
+The attestation pipeline has four stages:
+
+```
+off-chain governance run
+      │
+      ▼
+OracleBridge.create_attestation()     ← HMAC-SHA256 signed certificate
+      │
+      ▼
+options:  AvalancheBridge.send_attestation()   ← single tx (1 cert)
+          AvalancheBridge.send_batch()          ← batch tx (N certs)
+          OracleBridge.publish_merkle_batch()   ← Merkle root tx (1 tx for N certs)
+      │
+      ▼
+DOFValidationRegistry.registerAttestation() on Avalanche C-Chain
+      │
+      ▼
+EnigmaBridge → Supabase dof_trust_scores table
+```
+
+## Creating an attestation
+
+`OracleBridge` creates a signed `AttestationCertificate` from governance execution metrics. The certificate is signed with HMAC-SHA256 using a locally persisted secret key (`keys/oracle_key.json`).
+
+```python
+from core.oracle_bridge import OracleBridge, CertificateSigner, AttestationRegistry
+from core.oags_bridge import OAGSIdentity
+
+signer   = CertificateSigner()
+identity = OAGSIdentity()
+bridge   = OracleBridge(signer, identity)
+
+# Create a signed certificate from governance metrics
+cert = bridge.create_attestation(
+    task_id="task-001",
+    metrics={
+        "SS":  0.95,   # Stability Score
+        "GCR": 1.0,   # Governance Compliance Rate (must be 1.0 for COMPLIANT)
+        "PFI": 0.02,  # Provider Failure Index
+        "RP":  0.98,  # Resilience Probability
+        "SSR": 0.97,  # Step Success Rate
+    },
+)
+
+print(cert.governance_status)   # 'COMPLIANT' (GCR == 1.0) or 'NON_COMPLIANT'
+print(cert.z3_verified)         # True if all Z3 proofs passed
+print(cert.certificate_hash)    # BLAKE3/SHA256 hash of the signed payload
+print(cert.signature)           # HMAC-SHA256 hex signature
+
+# Verify before publishing
+if bridge.should_publish(cert):
+    tx = bridge.prepare_transaction(cert)  # prepares but does NOT send
+```
+
+Only `COMPLIANT` attestations (`GCR == 1.0`) are eligible for on-chain publishing. `should_publish()` returns `False` for non-compliant certificates.
+
+## Publishing to Avalanche
+
+Set the required environment variables, then use `AvalancheBridge` to send transactions:
+
+```bash
+# .env
+AVALANCHE_RPC_URL=https://api.avax.network/ext/bc/C/rpc
+AVALANCHE_PRIVATE_KEY=0x...
+VALIDATION_REGISTRY_ADDRESS=0x88f6043B091055Bbd896Fc8D2c6234A47C02C052
+```
+
+```python
+from core.avalanche_bridge import AvalancheBridge
+
+bridge = AvalancheBridge()
+
+if bridge.is_online:
+    # Single attestation
+    result = bridge.send_attestation(
+        certificate_hash=cert.certificate_hash,
+        agent_id=cert.agent_identity,
+        compliant=True,
+    )
+    print(result)
+    # → {"status": "confirmed", "tx_hash": "0x...",
+    #    "block_number": 48291034, "gas_used": 42100, ...}
+
+    # Verify on-chain
+    on_chain = bridge.verify_on_chain(cert.certificate_hash)
+    print(on_chain["compliant"], on_chain["timestamp"])
+```
+
+If `AVALANCHE_RPC_URL` or the private key are not set, `AvalancheBridge` operates in offline mode and all send methods return `{"status": "offline"}`.
+
+## Merkle tree batching
+
+To minimize gas costs, multiple attestations can be committed as a single Merkle root. N attestations become 1 on-chain transaction.
+
+```python
+from core.oracle_bridge import OracleBridge
+
+# Collect multiple certificates
+certs = [cert_1, cert_2, cert_3, ...]
+
+# Build Merkle tree and get batch info
+batch_info = bridge.publish_merkle_batch(certs)
+print(batch_info["root"])          # SHA256 Merkle root
+print(batch_info["leaf_count"])    # number of certificates in batch
+print(batch_info["all_proofs_valid"])  # True if all inclusion proofs verified
+
+# Send the root as a single on-chain tx
+if avax_bridge.is_online:
+    tx = avax_bridge.send_merkle_root(
+        merkle_root=batch_info["root"],
+        batch_id=batch_info["batch_id"],
+        leaf_count=batch_info["leaf_count"],
+    )
+```
+
+Individual proofs are verifiable off-chain against the published root using `core/merkle_tree.py`.
+
+## Trust scores and agent identities
+
+Two agents have registered trust scores tracked on-chain:
+
+| Token ID | Identity | Combined Trust Score |
+|---|---|---|
+| `#1686` | AvaBuilder | 0.85 |
+| `#1687` | Apex | 0.85 |
+
+Agent resolution uses `token_id` (OAGS identity), not wallet address.
+
+## Enigma Bridge integration
+
+After on-chain publishing, `OracleBridge.publish_to_enigma()` writes the trust score to the Supabase `dof_trust_scores` table:
+
+```python
+result = bridge.publish_to_enigma(
+    cert=cert,
+    ast_score=0.97,   # AST verifier score
+    acr=0.95,         # Adversarial compliance rate
+)
+print(result["status"])  # 'published'
+```
+
+The Enigma `combined_trust_view` aggregates DOF governance metrics, Centinela scores, and community ratings into a single trust view per agent.
+
+Requires `ENIGMA_DATABASE_URL` in the environment:
+
+```bash
+ENIGMA_DATABASE_URL=postgresql://user:pass@host:5432/postgres
+```
+
+## Attestation registry
+
+All certificates are persisted locally to `logs/attestations.jsonl` regardless of whether on-chain publishing succeeds:
+
+```python
+from core.oracle_bridge import AttestationRegistry
+
+registry = AttestationRegistry()
+registry.add(cert)
+
+# Look up by hash
+found = registry.get_attestation(cert.certificate_hash)
+
+# Compliance rate across all stored certs
+rate = registry.get_compliance_rate()
+
+# All unpublished COMPLIANT certs ready for on-chain submission
+pending = registry.export_for_chain()
+
+# Mark as published after successful tx
+registry.mark_published(cert.certificate_hash)
+```

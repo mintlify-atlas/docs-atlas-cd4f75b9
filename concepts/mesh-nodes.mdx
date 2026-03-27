@@ -1,0 +1,179 @@
+---
+title: "Mesh nodes"
+description: "How DOF-MESH registers, routes, and fault-tolerates across cloud and local AI provider nodes."
+---
+
+The DOF-MESH node layer turns a collection of heterogeneous LLM providers into a single unified compute fabric. Nodes communicate through a filesystem-based inbox protocol, and a smart router selects the optimal node for each task type.
+
+## NodeMesh internals
+
+`core/node_mesh.py` is composed of three cooperating subsystems:
+
+| Subsystem | Responsibility |
+|-----------|---------------|
+| **NodeRegistry** | Persists node metadata (role, status, active tasks, session ID, provider) to `logs/mesh/nodes.json` using file locking for concurrent-safe writes. |
+| **MessageBus** | Writes every message to the global `messages.jsonl` log and delivers a copy to the recipient's inbox directory. Supports point-to-point and broadcast (`to_node="*"`) delivery. |
+| **MeshDaemon** | Runs the autonomous mesh loop: discover sessions, process inboxes, wake idle nodes, prune stale nodes, and log state. |
+
+Nodes are authenticated via RBAC on registration. Eight roles are defined — `ARCHITECT`, `RESEARCHER`, `GUARDIAN`, `WORKER`, `COORDINATOR`, `AUDITOR`, `ADMIN`, `SECURITY` — each with a specific set of permissions (`NODE_CREATE`, `TASK_EXECUTE`, `SECURITY_MODIFY`, etc.). A sliding-window rate limiter caps each node at 100 requests per 60-second window.
+
+## Node types
+
+### Cloud API nodes
+
+These nodes dispatch work to remote LLM providers via `core/api_node_runner.py`:
+
+| Node ID | Provider | Speed | Cost | Best for |
+|---------|----------|-------|------|----------|
+| `cerebras-llama` | Cerebras | 868 tok/s | Free | Fast inference |
+| `deepseek-coder` | DeepSeek | 120 tok/s | $0.27/M tokens | Code generation |
+| `sambanova` | SambaNova | 200 tok/s | Free | Large context |
+| `nvidia-nim` | NVIDIA NIM | 150 tok/s | Free tier | Complex reasoning |
+| `glm-5` | Zhipu GLM | 100 tok/s | Free | Multilingual |
+| `gemini-flash` | Gemini | — | Free / web | Analysis |
+| `groq` | Groq | — | Free tier | Low-latency inference |
+
+### Local nodes
+
+These nodes run models on local hardware via `core/local_node_runner.py` (Ollama / MLX):
+
+| Node ID | Backend | Speed | Cost |
+|---------|---------|-------|------|
+| `local-qwen` | Ollama | 60 tok/s | $0.00 |
+| `local-agi-m4max` | MLX (Apple Neural Engine) | 230 tok/s ANE | $0.00 |
+
+## Smart routing with MeshRouterV2
+
+`core/mesh_router_v2.py` is a thread-safe singleton that scores every candidate node and returns the best match:
+
+```
+score = specialty_bonus - (WEIGHT_LATENCY × latency_ms) - (WEIGHT_ACTIVE × active_tasks)
+```
+
+- `WEIGHT_SPECIALTY = 1000.0` — a specialty match dominates the score
+- `WEIGHT_LATENCY = 1.0` — penalty per millisecond of EWMA latency
+- `WEIGHT_ACTIVE = 50.0` — penalty per active task already on the node
+
+Latency estimates are maintained with an Exponential Weighted Moving Average (α = 0.3):
+
+```
+new_latency = 0.3 × sample + 0.7 × previous
+```
+
+Task types map to specialty keywords:
+
+| Task type | Matched keywords |
+|-----------|------------------|
+| `code` | `code`, `coder`, `builder`, `architect`, `dev` |
+| `test` | `test`, `qa`, `guardian`, `cerberus`, `verifier` |
+| `docs` | `docs`, `narrator`, `writer`, `documenter` |
+| `research` | `research`, `researcher`, `analyst`, `scout` |
+| `security` | `security`, `guardian`, `icarus`, `cerberus`, `shield` |
+| `consensus` | `consensus`, `reviewer`, `arbitrator`, `judge` |
+
+Using the router:
+
+```python
+from core.node_mesh import NodeMesh
+
+mesh = NodeMesh()
+
+# Explicit routing to a named node
+msg = mesh.send_message("commander", "deepseek-coder", "write a binary search")
+
+# Smart routing — MeshRouterV2 picks optimal node based on latency + specialty + cost
+msg = mesh.send_message("commander", "auto", "refactor this module",
+                        route_task_type="code")
+# → selected: cerebras-llama (868 tok/s, 0 active tasks)
+```
+
+All routing decisions are appended to `logs/mesh/router_v2.jsonl` as structured `RouteDecision` records.
+
+## Circuit breakers
+
+`core/mesh_circuit_breaker.py` protects every node with a per-node circuit breaker that transitions through three states:
+
+```
+         failure threshold exceeded
+CLOSED ─────────────────────────────► OPEN
+  ▲                                      │
+  │ success                              │ timeout elapsed
+  │                                      ▼
+  └────────────────────────── HALF_OPEN ◄┘
+                probe call succeeds
+```
+
+| State | Behavior |
+|-------|----------|
+| `CLOSED` | Normal operation. All calls pass through. |
+| `OPEN` | Node is isolated. Calls raise `CircuitOpenError` immediately. |
+| `HALF_OPEN` | A single probe call is allowed. If it succeeds the circuit closes; if it fails the circuit reopens. |
+
+When `MeshOrchestrator` finds the selected node's circuit `OPEN`, it falls back to the `CostOptimizer`'s cheapest viable node — provided that node's circuit is not also `OPEN`.
+
+## Inbox protocol
+
+Every node has a directory at `logs/mesh/inbox/{node_id}/`. Tasks are delivered as JSON files:
+
+```
+logs/mesh/inbox/
+  cerebras-llama/
+    a3f9c1b2d4e5.json          ← pending task
+    a3f9c1b2d4e5-RESPONSE.json ← completed result
+  deepseek-coder/
+    8b7e2f1a3d0c.json
+    8b7e2f1a3d0c-FAILED.json   ← failure record
+```
+
+A task file has the shape of a `MeshMessage`:
+
+```json
+{
+  "msg_id": "a3f9c1b2d4e5",
+  "from_node": "commander",
+  "to_node": "cerebras-llama",
+  "content": "write a binary search in Python",
+  "msg_type": "task",
+  "timestamp": 1743120000.0,
+  "read": false,
+  "reply_to": null
+}
+```
+
+When E2E encryption is active (NaCl box), the file is written as `{msg_id}.enc` instead. The `read_inbox()` method transparently decrypts `.enc` files and reads plaintext `.json` files.
+
+<Tip>
+Any process — including non-Python scripts — can join the mesh by reading its inbox directory and writing a `{msg_id}-RESPONSE.json` file. No SDK or library is required.
+</Tip>
+
+## Running the mesh
+
+```bash
+# Start all provider nodes as daemons
+python3 core/api_node_runner.py \
+  --nodes deepseek-coder cerebras-llama gemini-flash local-qwen \
+  --daemon
+
+# Launch the autonomous planner (scans repo every 60 min, dispatches work)
+python3 core/autonomous_planner.py --interval 60
+
+# Live mesh health dashboard
+python3 scripts/mesh_health_dashboard.py --live
+
+# REST API + browser dashboard on :8080
+python3 core/mesh_bridge.py --port 8080
+```
+
+You can also run the mesh daemon programmatically:
+
+```python
+import asyncio
+from core.node_mesh import NodeMesh
+
+mesh = NodeMesh()
+mesh.register_node("commander", "orchestrator")
+mesh.register_node("architect", "code architecture and implementation")
+
+# Run 10 mesh cycles, 30 seconds apart
+asyncio.run(mesh.run_mesh(max_cycles=10, interval=30))
+```

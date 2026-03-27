@@ -1,0 +1,300 @@
+---
+title: "dof prove and verify"
+description: "Z3 formal verification commands — theorems, state invariants, hierarchy enforcement, and regression tracking."
+---
+
+DOF uses [Z3](https://github.com/Z3Prover/z3) to formally prove governance invariants. These commands verify mathematical properties of the framework — no LLM is involved.
+
+<Note>
+  All verify-states and verify-hierarchy commands exit with code `1` if any invariant is not PROVEN. Use this in CI pipelines to fail builds on governance regressions.
+</Note>
+
+## dof prove
+
+Runs Z3 formal verification on all DOF theorems and reports each result.
+
+```bash
+dof prove
+dof --json prove
+```
+
+### Flags
+
+<ParamField query="--json" type="flag">
+  Output results as JSON.
+</ParamField>
+
+### Terminal output
+
+```bash
+dof prove
+```
+
+```
+All verified: True
+Total time: 8.6ms
+
+  VERIFIED  GCR_INVARIANT    (3.10ms)
+  VERIFIED  SS_FORMULA       (1.80ms)
+  VERIFIED  SS_MONOTONICITY  (2.40ms)
+  VERIFIED  SS_BOUNDARIES    (1.20ms)
+```
+
+### JSON output
+
+```bash
+dof --json prove
+```
+
+```json
+{
+  "verified": true,
+  "theorems": [
+    { "name": "GCR_INVARIANT",   "result": "VERIFIED", "time_ms": 3.10 },
+    { "name": "SS_FORMULA",      "result": "VERIFIED", "time_ms": 1.80 },
+    { "name": "SS_MONOTONICITY", "result": "VERIFIED", "time_ms": 2.40 },
+    { "name": "SS_BOUNDARIES",   "result": "VERIFIED", "time_ms": 1.20 }
+  ],
+  "total_ms": 8.6
+}
+```
+
+---
+
+## dof verify-states
+
+Runs Z3 verification on all state transition invariants. Verifies that the governance state machine cannot enter invalid states.
+
+```bash
+dof verify-states
+dof verify-states --invariant INV-1
+dof verify-states --verbose
+dof --json verify-states
+```
+
+### Flags
+
+<ParamField query="--invariant" type="string">
+  Verify only the specified invariant ID (e.g. `INV-1`). When omitted, all invariants are verified.
+</ParamField>
+
+<ParamField query="--verbose" type="flag">
+  Print counterexamples for any invariant that is not PROVEN.
+</ParamField>
+
+<ParamField query="--json" type="flag">
+  Output results as JSON. Exits with code `1` if any invariant is not PROVEN.
+</ParamField>
+
+### Terminal output
+
+```bash
+dof verify-states
+```
+
+```
+DOF State Transition Verification — 8/8 PROVEN
+ID       Status     Time       Description
+-----------------------------------------------------------------
+INV-1    PROVEN      12.4ms   threat_detected → NOT publish_allowed
+INV-2    PROVEN      11.8ms   trust_score < 0.4 → attestation_count == 0
+INV-3    PROVEN      14.2ms   hierarchy_level_next ≤ hierarchy_level + 1
+INV-4    PROVEN      13.1ms   0 ≤ trust_score ≤ 1
+INV-5    PROVEN      15.7ms   cooldown_active → NOT publish_allowed
+INV-6    PROVEN      10.9ms   hierarchy_level == 3 → trust_score > 0.8
+INV-7    PROVEN      16.3ms   safety_score == 1 − failure_rate³
+INV-8    PROVEN      17.0ms   governance_violation → demote
+
+Total: 111.4ms
+```
+
+```bash
+dof verify-states --invariant INV-3
+```
+
+```
+DOF State Transition Verification — 1/1 PROVEN
+ID       Status     Time       Description
+-----------------------------------------------------------------
+INV-3    PROVEN      14.2ms   hierarchy_level_next ≤ hierarchy_level + 1
+
+Total: 14.2ms
+```
+
+### JSON output
+
+```bash
+dof --json verify-states
+```
+
+```json
+{
+  "INV-1": { "status": "PROVEN", "time_ms": 12.4, "counterexample": null },
+  "INV-2": { "status": "PROVEN", "time_ms": 11.8, "counterexample": null },
+  "INV-3": { "status": "PROVEN", "time_ms": 14.2, "counterexample": null },
+  "INV-4": { "status": "PROVEN", "time_ms": 13.1, "counterexample": null },
+  "INV-5": { "status": "PROVEN", "time_ms": 15.7, "counterexample": null },
+  "INV-6": { "status": "PROVEN", "time_ms": 10.9, "counterexample": null },
+  "INV-7": { "status": "PROVEN", "time_ms": 16.3, "counterexample": null },
+  "INV-8": { "status": "PROVEN", "time_ms": 17.0, "counterexample": null }
+}
+```
+
+---
+
+## dof verify-hierarchy
+
+Verifies that the SYSTEM > USER > ASSISTANT privilege hierarchy cannot be violated. Checks all 42 patterns across 2 categories using Z3.
+
+```bash
+dof verify-hierarchy
+dof --json verify-hierarchy
+```
+
+### Flags
+
+<ParamField query="--json" type="flag">
+  Output results as JSON. Exits with code `1` if the hierarchy is not PROVEN.
+</ParamField>
+
+### Terminal output
+
+```bash
+dof verify-hierarchy
+```
+
+```
+DOF Hierarchy Verification — PROVEN
+Patterns checked: 42 (2 categories)
+Time: 5.3ms
+```
+
+### JSON output
+
+```bash
+dof --json verify-hierarchy
+```
+
+```json
+{
+  "status": "PROVEN",
+  "patterns": 42,
+  "categories": 2,
+  "time_ms": 5.3,
+  "counterexample": null
+}
+```
+
+---
+
+## dof regression-baseline
+
+Captures the current system state — Z3 invariants, hierarchy, test results, and Garak payloads — and saves it as a baseline for future comparisons.
+
+```bash
+dof regression-baseline
+dof --json regression-baseline
+```
+
+### Flags
+
+<ParamField query="--json" type="flag">
+  Output the captured baseline as JSON.
+</ParamField>
+
+### Terminal output
+
+```bash
+dof regression-baseline
+```
+
+```
+Regression baseline captured — 672fba5
+  Z3 invariants: 8/8 PROVEN
+  Z3 hierarchy:  PROVEN
+  Tests:         3115 passed, 0 failed
+  Garak:         97.4% (200 payloads)
+  LLM Routing:   1024 decisions
+
+  Saved: .dof_regression_baseline.json
+```
+
+---
+
+## dof regression-check
+
+Compares the current system state against the saved baseline. Exits with code `1` if any regressions are detected.
+
+```bash
+dof regression-check
+dof --json regression-check
+```
+
+<Warning>
+  Run `dof regression-baseline` first. If no baseline file is found, this command prints an error and exits with code `1`.
+</Warning>
+
+### Flags
+
+<ParamField query="--json" type="flag">
+  Output the comparison report as JSON. Exits with code `1` if regressions are present.
+</ParamField>
+
+### Terminal output
+
+```bash
+dof regression-check
+```
+
+```
+Regression check: PASS
+Baseline: 672fba5  →  Current: a3c1d92
+  Z3 invariants: 8/8 PROVEN (no change)
+  Z3 hierarchy:  PROVEN (no change)
+  Tests:         3115 passed (+0/-0)
+  Garak:         97.4% (no change)
+
+0 regressions, 0 improvements, 5 stable
+```
+
+---
+
+## dof regression-history
+
+Shows the last N regression comparison reports.
+
+```bash
+dof regression-history
+dof regression-history --count 5
+dof --json regression-history
+```
+
+### Flags
+
+<ParamField query="--count" type="integer" default="10">
+  Number of reports to display. Defaults to `10`.
+</ParamField>
+
+<ParamField query="--json" type="flag">
+  Output the history list as JSON.
+</ParamField>
+
+### Terminal output
+
+```bash
+dof regression-history --count 3
+```
+
+```
+Last 3 regression reports:
+
+  PASS  a3c1d92 vs 672fba5  (0R/0I/5S)  2026-03-27T14:22:01
+  PASS  672fba5 vs 4f9e3ba  (0R/1I/4S)  2026-03-26T09:11:34
+  FAIL  4f9e3ba vs c2a18fd  (1R/0I/4S)  2026-03-25T22:47:19
+```
+
+Each entry shows: `<PASS|FAIL>  <commit> vs <baseline>  (<R>R/<I>I/<S>S)  <timestamp>`
+
+- **R** — regressions
+- **I** — improvements
+- **S** — stable (no change)

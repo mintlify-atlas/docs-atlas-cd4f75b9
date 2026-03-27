@@ -1,0 +1,146 @@
+---
+title: "Architecture"
+description: "How DOF-MESH layers interfaces, observability, governance, and autonomous mesh infrastructure into a single coherent system."
+---
+
+DOF-MESH is structured as a stack of discrete layers. Each layer has a single responsibility and communicates downward only, which keeps concerns separated and makes every layer independently observable and testable.
+
+## Layered overview
+
+```
+Interfaces (CLI, A2A Server, Telegram, Voice, Dashboard)
+        ↓
+Experiment Layer (ExperimentDataset, BatchRunner, Schema)
+        ↓
+Observability Layer (RunTrace, StepTrace, DerivedMetrics)
+        ↓
+Crew Runner + Infrastructure (core/ — 127 modules)
+  ├── governance.py        → Constitution: HARD_RULES block, SOFT_RULES warn
+  ├── ast_verifier.py      → ASTVerifier — static analysis of generated code
+  ├── z3_verifier.py       → Z3 formal proofs (4 theorems, 42 hierarchy patterns)
+  ├── z3_gate.py           → Neurosymbolic gate (APPROVED/REJECTED/TIMEOUT/FALLBACK)
+  ├── supervisor.py        → Meta-supervisor: Q(0.4)+A(0.25)+C(0.2)+F(0.15)
+  ├── node_mesh.py         → NodeRegistry + MessageBus + MeshDaemon
+  ├── autonomous_daemon.py → 4 phases: Perceive → Decide → Execute → Evaluate
+  └── claude_commander.py  → 5 modes: SDK, Spawn, Team, Debate, Peers
+        ↓
+9 Specialized Agents (config/agents.yaml + agents/*/SOUL.md)
+        ↓
+16 Tools + 4 MCP Servers (Filesystem, Web Search, Fetch, Knowledge Graph)
+```
+
+| Layer | Responsibility |
+|-------|---------------|
+| Interfaces | Entry points: CLI (`main.py`), A2A JSON-RPC server, Telegram, REST dashboard |
+| Experiment Layer | Batch execution, schema validation, dataset management |
+| Observability Layer | `RunTrace`, `StepTrace`, and five derived metrics (SS, PFI, RP, GCR, SSR) |
+| Crew Runner + Infrastructure | 127 core modules — routing, governance, scaling, security |
+| Agents | 9 CrewAI agents, each with a `SOUL.md` identity file |
+| Tools / MCP | 16 native tools and 4 MCP servers exposed via JSON-RPC 2.0 |
+
+## MeshOrchestrator — Phase 9 nervous system
+
+`MeshOrchestrator` is the central coordinator introduced in Phase 9. It is a thread-safe singleton that ties together every subsystem in the Crew Runner + Infrastructure layer.
+
+```
+                        ┌─────────────────────────────────┐
+                        │        MeshOrchestrator          │  ← Phase 9 nervous system
+                        │  route → circuit break → cost    │
+                        └──────────────┬──────────────────┘
+                                       │
+              ┌────────────────────────┼────────────────────────┐
+              ▼                        ▼                        ▼
+      MeshRouterV2              MeshAutoScaler           CostOptimizer
+   (O(√n) routing)          (hysteresis scale)        (provider matrix)
+              │                        │                        │
+              └────────────────────────┼────────────────────────┘
+                                       │
+                             ┌─────────▼─────────┐
+                             │      NodeMesh       │
+                             │  filesystem inbox  │
+                             └─────────┬──────────┘
+              ┌──────────────┬─────────┘──────────┬────────────┐
+              ▼              ▼                     ▼            ▼
+      cerebras-llama   deepseek-coder       gemini-flash   local-qwen
+      (868 tok/s)      ($0.27/M tok)        (free/web)     (free/local)
+```
+
+Each orchestration cycle:
+
+1. `MeshRouterV2` selects the best node by specialty, active-task count, and EWMA latency.
+2. `CostOptimizer` identifies the cheapest viable node from the provider matrix.
+3. The circuit breaker checks whether the selected node is `CLOSED`, `OPEN`, or `HALF_OPEN`.
+4. If the primary node's circuit is `OPEN`, the orchestrator falls back to the cost-optimal node.
+5. The result — including selected node, circuit state, latency, and success flag — is appended to `logs/mesh/orchestrator.jsonl`.
+
+You can drive the orchestrator directly:
+
+```python
+from core.mesh_orchestrator import MeshOrchestrator
+
+orch = MeshOrchestrator()
+
+# Orchestrate a single task
+result = orch.orchestrate({"task_id": "t1", "type": "code", "content": "..."})
+print(result.selected_node, result.circuit_state, result.success)
+
+# Get full mesh status
+status = orch.get_status()
+# → {work_orders_processed, work_orders_completed, mesh, routing, scaling, ...}
+
+# Evaluate scaling decision
+decision = orch.evaluate_scaling()
+# → ScalingDecision(action='hold', queue_depth=12, demand_score=0.24, ...)
+
+# Run autonomous loop (non-blocking)
+import threading
+threading.Thread(target=orch.run, kwargs={"interval": 30}, daemon=True).start()
+```
+
+## Filesystem-based protocol
+
+The NodeMesh communicates through plain JSON files — no broker, no SDK dependency:
+
+```
+logs/mesh/
+  nodes.json                    ← node registry (persisted, file-locked)
+  messages.jsonl                ← global message log
+  inbox/
+    cerebras-llama/
+      <msg_id>.json             ← task payload
+      <msg_id>-RESPONSE.json    ← completed result
+      <msg_id>-FAILED.json      ← failure record
+    deepseek-coder/
+      ...
+```
+
+Any model — local or remote — joins the mesh by reading its inbox directory and writing response files. There is no shared state beyond the filesystem, which makes the protocol language-agnostic and trivially auditable.
+
+<Info>
+Messages are E2E-encrypted with NaCl box when the recipient node has a registered public key. The system falls back to plaintext transparently.
+</Info>
+
+## Key components
+
+| Component | Module | Role |
+|-----------|--------|------|
+| `MeshRouterV2` | `core/mesh_router_v2.py` | O(√n) routing by specialty + load + latency |
+| `MeshAutoScaler` | `core/mesh_auto_scaler.py` | Hysteresis-based scale-up / scale-down |
+| `CostOptimizer` | `core/mesh_cost_optimizer.py` | Provider cost matrix, cheapest viable node |
+| `NodeMesh` | `core/node_mesh.py` | NodeRegistry + MessageBus + MeshDaemon |
+| `MeshCircuitBreaker` | `core/mesh_circuit_breaker.py` | Per-node CLOSED / OPEN / HALF_OPEN states |
+| `MeshMetricsCollector` | `core/mesh_metrics_collector.py` | Prometheus + JSONL telemetry |
+
+## Related concepts
+
+<CardGroup cols={3}>
+  <Card title="Governance layers" icon="shield" href="/concepts/governance-layers">
+    How the 7-layer governance stack enforces deterministic compliance without an LLM.
+  </Card>
+  <Card title="Mesh nodes" icon="circle-nodes" href="/concepts/mesh-nodes">
+    Node types, smart routing, circuit breakers, and the inbox protocol in detail.
+  </Card>
+  <Card title="Formal verification" icon="check-double" href="/concepts/formal-verification">
+    Z3 SMT proofs for state invariants and hierarchy patterns.
+  </Card>
+</CardGroup>

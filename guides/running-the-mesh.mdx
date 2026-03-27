@@ -1,0 +1,157 @@
+---
+title: "Running the mesh"
+description: "Start all DOF-MESH components — nodes, dashboard, HTTP bridge, and smart routing."
+---
+
+This guide walks you through starting every layer of the DOF-MESH: provider nodes, the live dashboard, the HTTP bridge, and smart routing via `NodeMesh`.
+
+## Prerequisites
+
+Install the SDK and set at least one provider key before starting:
+
+```bash
+pip install dof-sdk==0.5.0
+cp .env.example .env   # then fill in your API keys
+```
+
+<Note>
+`GROQ_API_KEY` is the only required key. All other providers are optional and activate automatically when their keys are present.
+</Note>
+
+## Startup sequence
+
+<Steps>
+  <Step title="Start the provider nodes">
+    Launch one or more LLM provider nodes with `api_node_runner.py`. Each node listed becomes reachable in the mesh inbox at `logs/mesh/inbox/{node_id}/`.
+
+    ```bash
+    python3 core/api_node_runner.py \
+      --nodes deepseek-coder cerebras-llama gemini-flash local-qwen \
+      --daemon
+    ```
+
+    The `--daemon` flag keeps the runner alive in the background. Remove it to run in the foreground and see live output.
+
+    The four nodes above cover the four primary providers:
+
+    | Node | Provider | Speed | Cost |
+    |---|---|---|---|
+    | `cerebras-llama` | Cerebras | 868 tok/s | Free |
+    | `deepseek-coder` | DeepSeek | 120 tok/s | $0.27/M |
+    | `gemini-flash` | Gemini | — | Free/web |
+    | `local-qwen` | Ollama | 60 tok/s | $0.00 |
+  </Step>
+
+  <Step title="Open the live dashboard">
+    The health dashboard streams real-time node status, queue depth, and circuit breaker states to your terminal:
+
+    ```bash
+    python3 scripts/mesh_health_dashboard.py --live
+    ```
+
+    Leave this running in a separate terminal while you operate the mesh.
+  </Step>
+
+  <Step title="Start the HTTP bridge">
+    The mesh bridge exposes a REST API and browser dashboard on port 8080:
+
+    ```bash
+    python3 core/mesh_bridge.py --port 8080
+    ```
+
+    Once running you can:
+    - Submit tasks via `POST http://localhost:8080/task`
+    - Query mesh state via `GET http://localhost:8080/status`
+    - View the browser dashboard at `http://localhost:8080`
+
+    The bridge translates HTTP requests into inbox messages that any node can pick up — no SDK or Python client required on the sending side.
+  </Step>
+
+  <Step title="Verify the mesh">
+    Run the formal verification suite to confirm all state invariants hold:
+
+    ```bash
+    python3 -m dof verify-states
+    # → 8/8 PROVEN in ~110ms
+
+    python3 -m dof --json health
+    ```
+  </Step>
+</Steps>
+
+## Orchestrating tasks with MeshOrchestrator
+
+`MeshOrchestrator` is the Phase 9 central nervous system. It combines the smart router, circuit breaker, cost optimizer, and auto-scaler into a single pipeline.
+
+```python
+from core.mesh_orchestrator import MeshOrchestrator
+
+orch = MeshOrchestrator()
+
+# Route and execute a single task
+result = orch.orchestrate({"task_id": "t1", "task_type": "code", "payload": "..."})
+print(result.selected_node, result.circuit_state, result.success)
+
+# Get full mesh status
+status = orch.get_status()
+# → {work_orders_processed, work_orders_completed, mesh, routing, scaling, ...}
+
+# Evaluate the current scaling decision
+decision = orch.evaluate_scaling()
+# → ScalingDecision(action='hold', queue_depth=12, demand_score=0.24, ...)
+
+# Run the autonomous orchestration loop (non-blocking)
+import threading
+threading.Thread(target=orch.run, kwargs={"interval": 30}, daemon=True).start()
+```
+
+Each call to `orchestrate()` runs through a five-step pipeline defined in `core/mesh_orchestrator.py`:
+
+1. **Router** — `MeshRouterV2` selects the best node by specialty, load, and latency (O(√n)).
+2. **Cost optimizer** — `CostOptimizer` independently suggests the cheapest viable node.
+3. **Selection** — router's choice is used unless the circuit is open, in which case the cost-optimal node is used as fallback.
+4. **Circuit breaker** — `MeshCircuitBreaker` guards the selected node (CLOSED / OPEN / HALF_OPEN).
+5. **Dispatch** — the task is sent to the node via `HyperionBridge` and logged to `logs/mesh/orchestrator.jsonl`.
+
+## Smart routing with NodeMesh
+
+For lower-level control, `NodeMesh` lets you send messages directly between named nodes. Pass `"auto"` as the destination to let `MeshRouterV2` pick the optimal node:
+
+```python
+from core.node_mesh import NodeMesh
+
+mesh = NodeMesh()
+
+# Explicit routing — send directly to deepseek-coder
+msg = mesh.send_message("commander", "deepseek-coder", "write a binary search")
+
+# Smart routing — MeshRouterV2 picks the optimal node
+# based on latency, specialty, and cost
+msg = mesh.send_message(
+    "commander",
+    "auto",
+    "refactor this module",
+    route_task_type="code",
+)
+# → selected: cerebras-llama (868 tok/s, 0 active tasks)
+```
+
+Messages are written as JSON files to `logs/mesh/inbox/{node_id}/`. Any model can join the mesh by reading and writing this directory — no SDK required.
+
+## Protocol overview
+
+```
+HTTP client
+    │  POST /task
+    ▼
+mesh_bridge.py :8080
+    │  JSON → inbox file
+    ▼
+logs/mesh/inbox/{node_id}/*.json
+    │  node polls inbox
+    ▼
+api_node_runner.py  (deepseek-coder | cerebras-llama | ...)
+    │  response
+    ▼
+logs/mesh/inbox/commander/{msg_id}-RESPONSE.json
+```

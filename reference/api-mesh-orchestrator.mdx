@@ -1,0 +1,481 @@
+---
+title: "MeshOrchestrator API"
+description: "Central nervous system of the DOF Mesh — routing, circuit breaking, cost optimization, and autonomous scaling."
+---
+
+The `MeshOrchestrator` is a singleton that coordinates all mesh activity: routing tasks to the optimal node, guarding against cascading failures via circuit breakers, tracking costs, and autonomously scaling the mesh up or down based on real-time demand.
+
+All decisions are deterministic and logged to `logs/mesh/orchestrator.jsonl`. No LLM is involved in any routing or scaling decision.
+
+```python
+from core.mesh_orchestrator import MeshOrchestrator
+from core.node_mesh import NodeMesh
+```
+
+---
+
+## `MeshOrchestrator`
+
+```python
+class MeshOrchestrator:
+    def __init__(self, mesh_dir=None, sla_ms=5000.0)
+```
+
+`MeshOrchestrator` is a **singleton** — all calls to the constructor return the same instance within a process. Initialize once at startup; subsequent instantiations are no-ops.
+
+### Constructor
+
+<ParamField path="mesh_dir" type="Path | None" default="logs/mesh">
+  Directory for all mesh state files: `orchestrator.jsonl`, `inbox/`, etc. Created automatically if it does not exist.
+</ParamField>
+
+<ParamField path="sla_ms" type="float" default="5000.0">
+  Target latency SLA in milliseconds. Used in the scaling demand score formula:
+  `D_net = 0.6 × (queue_depth / 50) + 0.4 × (avg_latency / sla_ms)`.
+</ParamField>
+
+### `.orchestrate(task)`
+
+Routes a single task through the full mesh pipeline and returns an `OrchestrationResult`.
+
+```python
+def orchestrate(self, task: dict) -> OrchestrationResult
+```
+
+**Pipeline (in order):**
+1. `MeshRouterV2.route(task_type)` — picks the best node by specialty, load, and latency history.
+2. `CostOptimizer.get_cheapest_node(context_length, task_type)` — identifies the cheapest viable node.
+3. Router's choice is preferred; cost optimizer's choice is used as fallback.
+4. If `EMERGENCY_MODE_v1.json` is active in the mesh dir, the cheapest node is forced.
+5. `MeshCircuitBreaker` guards the selected node — if the circuit is `OPEN`, the system falls back to the cost optimizer's node.
+6. The task is dispatched via `HyperionBridge.send_message()` and counters are updated.
+
+<ParamField path="task" type="dict" required>
+  Task descriptor. Fields:
+  - `task_type` (str, required) — determines routing. E.g. `"code"`, `"security"`, `"research"`, `"docs"`.
+  - `task_id` (str, optional) — unique ID. Auto-generated as `task-{epoch_ms}` if omitted.
+  - `context_length` (int, optional, default `4096`) — token context size, used by the cost optimizer.
+  - `payload` (any, optional) — arbitrary task data forwarded to the node.
+</ParamField>
+
+**Returns** an `OrchestrationResult` dataclass:
+
+<ResponseField name="task_id" type="str">
+  Task identifier.
+</ResponseField>
+
+<ResponseField name="task_type" type="str">
+  Task type used for routing.
+</ResponseField>
+
+<ResponseField name="routed_node" type="str">
+  Node selected by `MeshRouterV2`. `"unknown"` if the router failed.
+</ResponseField>
+
+<ResponseField name="cost_node" type="str">
+  Cheapest node suggested by `CostOptimizer`.
+</ResponseField>
+
+<ResponseField name="selected_node" type="str">
+  Final node the task was dispatched to.
+</ResponseField>
+
+<ResponseField name="circuit_state" type="str">
+  Circuit breaker state for the selected node: `"CLOSED"`, `"OPEN"`, or `"HALF_OPEN"`.
+</ResponseField>
+
+<ResponseField name="success" type="bool">
+  `True` if dispatch succeeded without a circuit breaker or dispatch exception.
+</ResponseField>
+
+<ResponseField name="error" type="str">
+  Error message if `success` is `False`, otherwise empty string.
+</ResponseField>
+
+<ResponseField name="latency_ms" type="float">
+  End-to-end dispatch latency in milliseconds.
+</ResponseField>
+
+### Example
+
+```python
+from core.mesh_orchestrator import MeshOrchestrator
+
+orch = MeshOrchestrator(sla_ms=3000.0)
+
+result = orch.orchestrate({
+    "task_type": "code",
+    "context_length": 8000,
+    "payload": "Implement a binary search function",
+})
+
+print(f"Routed to: {result.selected_node}")
+print(f"Circuit:   {result.circuit_state}")
+print(f"Latency:   {result.latency_ms}ms")
+```
+
+---
+
+### `.evaluate_scaling()`
+
+Evaluates whether the mesh should scale up, scale down, or hold. Uses the Phase 9 Hysteresis Multivectorial algorithm.
+
+```python
+def evaluate_scaling(self) -> ScalingDecision
+```
+
+**Algorithm:**
+```
+D_net = W_QUEUE × (queue_depth / QUEUE_DEPTH_HIGH)
+      + W_LATENCY × (avg_latency_ms / sla_ms)
+
+where W_QUEUE = 0.6, W_LATENCY = 0.4, QUEUE_DEPTH_HIGH = 50
+
+D_net > 1.0 OR health_score < 0.4  →  scale_up
+D_net < 0.2 AND health_score ≥ 0.8  →  scale_down
+otherwise                            →  hold
+```
+
+After computing the action, `MeshAutoScaler.check_load()` is called to generate per-node granular scale events, which are handled by `AutoProvisioner`.
+
+**Returns** a `ScalingDecision` dataclass:
+
+<ResponseField name="queue_depth" type="int">
+  Current number of pending tasks in the Hyperion queue.
+</ResponseField>
+
+<ResponseField name="health_score" type="float">
+  Mesh health score from `MeshMetricsCollector`, 0.0–1.0.
+</ResponseField>
+
+<ResponseField name="avg_latency_ms" type="float">
+  Rolling average task latency across recent orchestrations.
+</ResponseField>
+
+<ResponseField name="demand_score" type="float">
+  Computed `D_net` value.
+</ResponseField>
+
+<ResponseField name="action" type="str">
+  `"scale_up"`, `"scale_down"`, or `"hold"`.
+</ResponseField>
+
+<ResponseField name="scale_events" type="int">
+  Number of per-node `ScaleEvent` objects generated by `MeshAutoScaler`.
+</ResponseField>
+
+<ResponseField name="active_nodes" type="int">
+  Number of currently active nodes.
+</ResponseField>
+
+<ResponseField name="total_nodes" type="int">
+  Total registered nodes.
+</ResponseField>
+
+### Example
+
+```python
+decision = orch.evaluate_scaling()
+print(f"Action:       {decision.action}")
+print(f"Demand score: {decision.demand_score}")
+print(f"Health:       {decision.health_score}")
+print(f"Queue depth:  {decision.queue_depth}")
+print(f"Active nodes: {decision.active_nodes}/{decision.total_nodes}")
+```
+
+---
+
+### `.get_status()`
+
+Returns a complete snapshot of the orchestrator and all subsystems.
+
+```python
+def get_status(self) -> dict
+```
+
+```python
+status = orch.get_status()
+# {
+#   "work_orders_processed": 4,
+#   "work_orders_completed": 4,
+#   "completion_rate": 1.0,
+#   "orchestrator": {
+#     "total_orchestrated": 4,
+#     "total_successes": 4,
+#     "total_failures": 0,
+#     "success_rate": 1.0,
+#     "scaling_cycles": 1,
+#     "running": False,
+#     "sla_ms": 3000.0
+#   },
+#   "mesh": {"health_score": ..., "active_nodes": ..., ...},
+#   "routing": {"total_routes": 4, ...},
+#   "scaling": {"queue_depth": 0, "active_recommendations": [], "recommendation_count": 0},
+#   "timestamp": 1742994000.0
+# }
+```
+
+<ResponseField name="work_orders_processed" type="int">
+  Total tasks that have entered `orchestrate()`. Flat key for test compatibility.
+</ResponseField>
+
+<ResponseField name="work_orders_completed" type="int">
+  Tasks that completed successfully. Flat key for test compatibility.
+</ResponseField>
+
+<ResponseField name="completion_rate" type="float">
+  `completed / max(processed, 1)`, rounded to 4 decimal places.
+</ResponseField>
+
+<ResponseField name="orchestrator" type="dict">
+  Counters and configuration: `total_orchestrated`, `total_successes`, `total_failures`, `success_rate`, `scaling_cycles`, `running`, `sla_ms`.
+</ResponseField>
+
+<ResponseField name="mesh" type="dict">
+  Metrics summary from `MeshMetricsCollector.get_summary()`.
+</ResponseField>
+
+<ResponseField name="routing" type="dict">
+  Routing statistics from `MeshRouterV2.get_stats()`.
+</ResponseField>
+
+<ResponseField name="scaling" type="dict">
+  Queue depth, active scaling recommendations, and recommendation count.
+</ResponseField>
+
+---
+
+### `.run(interval, max_cycles)`
+
+Starts the autonomous orchestration loop. Blocks the calling thread.
+
+```python
+def run(self, interval: int = 30, max_cycles: int = 0) -> None
+```
+
+Each cycle:
+1. Calls `evaluate_scaling()`.
+2. Scans `inbox/**/task-*.json` for queued tasks and calls `orchestrate()` on each.
+3. Logs a `cycle_complete` event to `orchestrator.jsonl`.
+4. Sleeps for `interval` seconds.
+
+<ParamField path="interval" type="int" default="30">
+  Seconds between cycles.
+</ParamField>
+
+<ParamField path="max_cycles" type="int" default="0">
+  Stop after this many cycles. `0` means run indefinitely until `stop()` is called or `KeyboardInterrupt`.
+</ParamField>
+
+### `.stop()`
+
+Signals the `run()` loop to exit after the current cycle completes.
+
+```python
+orch.stop()
+```
+
+### `.reset()` (classmethod)
+
+Destroys the singleton instance. Used in tests to get a clean state.
+
+```python
+MeshOrchestrator.reset()
+```
+
+---
+
+## `NodeMesh`
+
+Manages the agent node registry and the inter-node message bus. Nodes communicate by sending messages to each other's inboxes.
+
+```python
+class NodeMesh:
+    def __init__(
+        self,
+        cwd=None,
+        model="claude-opus-4-6",
+        max_budget_usd=100.0,
+        mesh_dir="logs/mesh",
+        claude_home=None,
+    )
+```
+
+### Constructor
+
+<ParamField path="cwd" type="str | None">
+  Working directory for spawned Claude sessions. Defaults to `os.getcwd()`.
+</ParamField>
+
+<ParamField path="model" type="str" default="claude-opus-4-6">
+  Default Claude model for new nodes.
+</ParamField>
+
+<ParamField path="max_budget_usd" type="float" default="100.0">
+  Per-session budget cap in USD.
+</ParamField>
+
+<ParamField path="mesh_dir" type="str" default="logs/mesh">
+  Directory for mesh state files: `nodes.json`, `messages.jsonl`, `inbox/`, `mesh_events.jsonl`.
+</ParamField>
+
+<ParamField path="claude_home" type="str | None">
+  Path to the Claude config directory for session discovery. Defaults to `~/.claude`.
+</ParamField>
+
+### `.register_node(node_id, role, tools=None, model=None)`
+
+Registers a new node or updates an existing one. Creates an inbox directory and auto-authenticates the node with an inferred RBAC role.
+
+```python
+def register_node(
+    self,
+    node_id: str,
+    role: str,
+    tools: list | None = None,
+    model: str | None = None,
+) -> MeshNode
+```
+
+<ParamField path="node_id" type="str" required>
+  Unique identifier for the node.
+</ParamField>
+
+<ParamField path="role" type="str" required>
+  Human-readable role string. Used to infer the RBAC `NodeRole` (e.g. `"architect"` → `NodeRole.ARCHITECT`). Known role keywords: `commander`, `orchestrator`, `architect`, `researcher`, `analyst`, `guardian`, `security`, `admin`, `auditor`, `narrator`, `reviewer`, `worker`.
+</ParamField>
+
+<ParamField path="tools" type="list | None">
+  List of tool names available to this node. Defaults to `["Read", "Edit", "Write", "Bash", "Glob", "Grep"]`.
+</ParamField>
+
+<ParamField path="model" type="str | None">
+  Override the mesh default model for this node.
+</ParamField>
+
+**Returns** the registered `MeshNode` dataclass.
+
+### `.send_message(from_node, to_node, content, msg_type, reply_to, route_task_type)`
+
+Sends a message from one node to another. Messages are written to the global `messages.jsonl` log and delivered to the recipient's inbox as a JSON file.
+
+```python
+def send_message(
+    self,
+    from_node: str,
+    to_node: str,
+    content: str,
+    msg_type: str = "task",
+    reply_to: str | None = None,
+    route_task_type: str | None = None,
+) -> MeshMessage
+```
+
+<ParamField path="from_node" type="str" required>
+  Sender node ID. Must be registered or at least rate-limit-checked.
+</ParamField>
+
+<ParamField path="to_node" type="str" required>
+  Recipient node ID, or `"*"` to broadcast to all nodes except the sender. Pass `"auto"` together with `route_task_type` to let `MeshRouterV2` select the destination.
+</ParamField>
+
+<ParamField path="content" type="str" required>
+  Message content.
+</ParamField>
+
+<ParamField path="msg_type" type="str" default="task">
+  Message type: `"task"`, `"result"`, `"query"`, `"alert"`, or `"sync"`.
+</ParamField>
+
+<ParamField path="reply_to" type="str | None">
+  Message ID this message is replying to.
+</ParamField>
+
+<ParamField path="route_task_type" type="str | None">
+  When `to_node="auto"`, this value is passed to `MeshRouterV2.route()` to select the best destination automatically.
+</ParamField>
+
+**Returns** the `MeshMessage` dataclass that was written to the bus.
+
+<Note>
+  Nodes are rate-limited to 100 messages per 60-second window. Exceeding the limit raises `RateLimitExceededError`. RBAC also applies — only nodes with a messaging-capable role (all roles except `AUDITOR`) can send messages.
+</Note>
+
+### Example
+
+```python
+from core.node_mesh import NodeMesh
+
+mesh = NodeMesh(mesh_dir="logs/mesh")
+
+# Register nodes
+mesh.register_node("architect", "architect")
+mesh.register_node("researcher", "researcher")
+
+# Direct message
+msg = mesh.send_message(
+    from_node="architect",
+    to_node="researcher",
+    content="Need a threat model for the new API",
+    msg_type="task",
+)
+
+# Auto-routed message (MeshRouterV2 picks the destination)
+msg = mesh.send_message(
+    from_node="architect",
+    to_node="auto",
+    content="Implement binary search",
+    route_task_type="code",
+)
+
+# Broadcast to all nodes
+mesh.broadcast("architect", "New API design ready for review")
+
+# Read inbox
+messages = mesh.read_inbox("researcher")
+for m in messages:
+    print(f"From {m.from_node}: {m.content[:80]}")
+```
+
+---
+
+## `MeshNode` dataclass
+
+Represents a registered node in the mesh.
+
+```python
+@dataclass
+class MeshNode:
+    node_id: str
+    role: str
+    session_id: str | None = None
+    status: str = "idle"     # idle | active | spawning | error
+    last_active: float = 0
+    messages_sent: int = 0
+    messages_received: int = 0
+    tools: list = ...
+    model: str = "claude-opus-4-6"
+    created_at: float = ...
+    specialty: str = ""
+    provider: str = ""
+    context_window: int = 0
+    cost_per_1k: float = 0.0
+    notes: str = ""
+```
+
+---
+
+## `MeshMessage` dataclass
+
+```python
+@dataclass
+class MeshMessage:
+    msg_id: str         # 12-char UUID4 hex
+    from_node: str
+    to_node: str        # "*" for broadcast
+    content: str
+    msg_type: str = "task"
+    timestamp: float = ...
+    read: bool = False
+    reply_to: str | None = None
+```

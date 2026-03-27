@@ -1,0 +1,244 @@
+---
+title: "Providers and agents"
+description: "LLM providers, provider chains, the 17 specialized CrewAI agents, and all 11 crews."
+---
+
+DOF-MESH routes tasks across 8 LLM providers and orchestrates work through 17 specialized CrewAI agents organized into 11 crews.
+
+## LLM providers
+
+All providers operate on free or low-cost tiers. The mesh routes tasks to the optimal provider based on task type, context size, and current provider health.
+
+| Provider | Model | Speed | Cost | Best for |
+|---|---|---|---|---|
+| Cerebras | GPT-OSS 120B | 868 tok/s | Free (1M tok/day) | Fast inference, QA, verification |
+| DeepSeek Coder | DeepSeek Coder V2 | 120 tok/s | $0.27/M | Code generation |
+| SambaNova | DeepSeek V3.2 | 200 tok/s | Free (backup) | Large context (24K limit) |
+| NVIDIA NIM | Qwen3.5-397B, Kimi K2.5 | 150 tok/s | Free tier (1000 credits) | Complex reasoning, architecture |
+| GLM-5 (Zhipu) | GLM-4.7-Flash | 100 tok/s | Free | Multilingual, fast tasks |
+| Gemini Flash | Gemini 2.5 Flash | — | Free (20 req/day) | Analysis, 1M-token contexts |
+| Groq | Llama 3.3 70B, Kimi K2 | — | Free (12K TPM) | Research, tool-calling |
+| local-qwen | Qwen (Ollama/MLX) | 60 tok/s | $0.00 | Sovereign compute |
+| local-agi-m4max | Local model (M4 Max ANE) | 230 tok/s | $0.00 | M4 Max local inference |
+
+### Provider rate limits
+
+| Provider | Limit | Notes |
+|---|---|---|
+| Groq | 12K TPM | Key expires frequently; monitor via `validate_keys()` |
+| Cerebras | 1M tokens/day | Qwen3 not available (404) |
+| NVIDIA NIM | 1000 credits | Use `nvidia_nim/` prefix in model string |
+| Zhipu | Generous | Pass `extra_body={"enable_thinking": False}` |
+| SambaNova | 24K context | Backup only — context window is very limited |
+| Gemini | 20 req/day | 1M-token context window |
+
+## Provider chains and fallback
+
+Every agent role has a provider chain defined in `llm_config.py`. When a provider is rate-limited or fails, `crew_runner.py` marks it as exhausted and rebuilds the crew — the next provider in the chain is automatically selected.
+
+| Role | Chain (first available wins) |
+|---|---|
+| Code Architect | MiniMax M2.1 → Kimi K2 (Groq) → GPT-OSS (Cerebras) → GLM (Zhipu) → Kimi K2.5 (NVIDIA) |
+| Research Analyst | MiniMax M2.1 → Llama 3.3 (Groq) → GPT-OSS (Cerebras) → GLM (Zhipu) → DeepSeek V3.2 (NVIDIA) |
+| MVP Strategist | MiniMax M2.1 → GPT-OSS (Cerebras) → Llama 3.3 (Groq) → GLM (Zhipu) → Qwen3.5-397B (NVIDIA) |
+| QA Reviewer | MiniMax M2.1 → GPT-OSS (Cerebras) → Llama 3.3 (Groq) → GLM (Zhipu) → DeepSeek V3.2 (NVIDIA) |
+| Data Engineer | MiniMax M2.1 → GPT-OSS (Cerebras) → Llama 3.3 (Groq) → GLM (Zhipu) → DeepSeek V3.2 (NVIDIA) |
+| Project Organizer | MiniMax M2.1 → Qwen3-32B (Groq) → GPT-OSS (Cerebras) → GLM (Zhipu) → DeepSeek V3.2 (NVIDIA) |
+| Narrative / Content | MiniMax M2.1 → GPT-OSS (Cerebras) → Llama 3.3 (Groq) → GLM (Zhipu) → DeepSeek V3.2 (NVIDIA) |
+| Verifier | MiniMax M2.1 → GPT-OSS (Cerebras) → Llama 3.3 (Groq) → GLM (Zhipu) → DeepSeek V3.2 (NVIDIA) |
+
+The circuit breaker in `llm_config.py` opens after 3 failures within 5 minutes, routing around the degraded provider automatically.
+
+### Configuring API keys
+
+```bash
+cp .env.example .env
+```
+
+```bash
+# Required
+GROQ_API_KEY=gsk_your_key_here
+
+# Optional — each activates an additional provider
+GEMINI_API_KEY=
+NVIDIA_API_KEY=
+CEREBRAS_API_KEY=
+SAMBANOVA_API_KEY=
+OPENROUTER_API_KEY=
+
+# Enigma integration
+ENIGMA_DATABASE_URL=postgresql://user:pass@host:5432/postgres
+```
+
+Check which keys are active at runtime:
+
+```python
+from llm_config import validate_keys
+status = validate_keys()
+# → {"groq": True, "cerebras": False, "nvidia": True, ...}
+```
+
+## Smart router
+
+`get_llm_smart()` in `llm_config.py` implements neurosymbolic routing — the deterministic router decides which LLM is invoked based on context size, task type, and keyword heuristics:
+
+```python
+from llm_config import get_llm_smart
+
+# Explicit task type routing
+llm = get_llm_smart(role="code_architect", task_type="architecture")
+# → Kimi K2.5 (NVIDIA NIM)
+
+llm = get_llm_smart(role="research_analyst", task_type="research")
+# → DeepSeek V3.2 (NVIDIA NIM)
+
+llm = get_llm_smart(role="qa_reviewer", task_type="verification")
+# → MiniMax M2.1
+
+# Large context → Gemini automatically
+llm = get_llm_smart(role="narrator", task_text=very_long_document)
+# → Gemini 2.5 Flash (if context > 50K tokens)
+```
+
+Valid `task_type` values: `architecture`, `research`, `verification`, `fast`, `fallback`.
+
+## Specialized agents
+
+All 17 agents are defined in `config/agents.yaml`. Each agent has a SOUL.md file in `agents/{name}/SOUL.md` that contains its persona, operating principles, and constitutional constraints.
+
+<Accordion title="Orchestrator Lead (lider_orquestador)">
+Coordinates the entire agent team. Assigns tasks based on each agent's strengths, resolves conflicts, and ensures all agents work coherently toward the final objective. Has `allow_delegation: true`. Backed by a 20-year CTO persona.
+</Accordion>
+
+<Accordion title="File & Structure Organizer (organizador_archivos)">
+Keeps the project structure clean: organizes files, directories, naming conventions, and documentation. Removes dead code and enforces conventions (kebab-case, PascalCase, barrel exports).
+</Accordion>
+
+<Accordion title="Product Manager (product_manager)">
+Defines what to build. Writes user stories with acceptance criteria, maintains the roadmap, and evaluates decisions through the lens of user impact, DAU, retention, and NPS.
+</Accordion>
+
+<Accordion title="Operations Director (director_operaciones)">
+Creates execution plans, manages task dependencies, defines timelines, and identifies risks. Backed by a COO persona with expertise in Scrum, Kanban, and process optimization. Has `allow_delegation: true`.
+</Accordion>
+
+<Accordion title="Business Development (bizdev)">
+Designs business models, identifies revenue opportunities, analyzes competition, and proposes go-to-market strategies. Specializes in Web3/DeFi, Business Model Canvas, and unit economics.
+</Accordion>
+
+<Accordion title="Software Architect (arquitecto)">
+Designs technical architecture: stack selection, API design, database schemas, and scalability patterns. Covers Node.js, Python, Solidity, TypeScript, microservices, and REST/GraphQL.
+</Accordion>
+
+<Accordion title="Full-Stack Developer (developer)">
+Implements complete end-to-end features across frontend, backend, smart contracts, and external API integrations. Follows SOLID and DRY principles. Expert in TypeScript, Python, React, and Solidity.
+</Accordion>
+
+<Accordion title="QA Engineer (qa_engineer)">
+Writes unit, integration, and end-to-end tests. Finds edge cases and race conditions. Expert in Jest, Pytest, Cypress, and Hardhat/Foundry for smart contract testing.
+</Accordion>
+
+<Accordion title="Researcher (investigador)">
+Researches technologies, APIs, documentation, competition, and best practices. Synthesizes complex information into actionable summaries. Always cites sources with URLs.
+</Accordion>
+
+<Accordion title="DevOps Engineer (devops)">
+Manages CI/CD pipelines, deployment (Railway/AWS), Docker, monitoring, and infrastructure security. Specializes in zero-downtime deployments and automated everything.
+</Accordion>
+
+<Accordion title="Blockchain Security Expert (seguridad_blockchain)">
+Audits smart contracts for reentrancy, flash loan attacks, oracle manipulation, and front-running. Has experience from Immunefi, Code4rena, and Sherlock. Uses Slither, Mythril, and Foundry fuzzing.
+</Accordion>
+
+<Accordion title="Ideation Expert (experto_ideacion)">
+Generates innovative ideas using Design Thinking, SCAMPER, Crazy 8s, Blue Ocean Strategy, and First Principles. Connects dots across industries and validates ideas against technical and business viability.
+</Accordion>
+
+<Accordion title="Multi-Chain Expert (experto_multichain)">
+Specializes in Avalanche (Subnets, C-Chain, Teleporter), Solana (Anchor, SPL, Raydium), Chainlink (Price Feeds, VRF, CCIP), and on-chain data analytics (Dune, The Graph, Flipside).
+</Accordion>
+
+<Accordion title="Quantum Computing Expert (experto_cuantico)">
+Applies quantum computing principles: post-quantum cryptography, quantum optimization, and assessment of quantum threats to blockchain security (Shor's algorithm vs RSA/ECDSA).
+</Accordion>
+
+<Accordion title="Cybersecurity Expert (seguridad_informatica)">
+Pentesting, server hardening, OWASP Top 10 analysis, zero trust architecture, and incident response. OSCP/CISSP/CEH certified persona with red team experience.
+</Accordion>
+
+<Accordion title="Methodologies Expert (experto_metodologias)">
+Implements Scrum, Kanban, SAFe, Lean Startup, Design Sprints, and Shape Up. Measures velocity, cycle time, lead time, and defect rate.
+</Accordion>
+
+<Accordion title="BPM Expert (experto_bpm)">
+Designs and optimizes business processes with BPMN 2.0, value stream mapping, RPA (UiPath, Automation Anywhere), and no-code automation (Zapier, n8n, Make).
+</Accordion>
+
+## Available crews
+
+A crew is a pre-configured pipeline of agents with a specific task flow. Run any crew with:
+
+```bash
+python main.py --mode <crew-name> --task "your task description"
+```
+
+| # | Crew | Description | Agents |
+|---|---|---|---|
+| 1 | `research` | Investigate and validate an idea | Pre-research + 5 agents |
+| 2 | `code-review` | Review code for quality and security | QA + Security |
+| 3 | `data` | Analyze Excel/CSV files | Data Engineer |
+| 4 | `database` | Analyze a database schema or queries | Data Engineer + Architect |
+| 5 | `full-mvp` | Build a complete MVP with code | 6 agents |
+| 6 | `enigma-audit` | Audit an agent, scanner, or database | Security + QA |
+| 7 | `grant-hunt` | Find and evaluate grants | Researcher + BizDev |
+| 8 | `content` | Generate content (posts, docs, copy) | Narrative |
+| 9 | `daily-ops` | Morning operations routine | Organizer + PM |
+| 10 | `weekly-report` | Weekly progress report | Organizer + Researcher |
+| 11 | `build` | Generate a full project with real code | Developer + Architect |
+
+### Research crew pipeline
+
+The research crew scores 8/10 on the DOF observability pipeline and follows this sequence:
+
+```
+Pre-research (5 programmatic web searches)
+  ↓ real data injected into context
+t1: Researcher (Groq)       → analyzes data
+t2: Strategist v1 (Cerebras) → drafts MVP plan
+t3: QA (Groq)               → verifies with additional searches
+t4: Verifier (Cerebras)     → scores + provides feedback
+t5: Strategist v2 (Cerebras) → produces FINAL improved plan
+```
+
+### Examples
+
+```bash
+# Research a market opportunity
+python main.py --mode research --task "DeFi lending protocols on Avalanche"
+
+# Build a complete MVP
+python main.py --mode full-mvp --task "a token-gated Discord bot"
+
+# Security audit
+python main.py --mode enigma-audit --task "audit the oracle_bridge module"
+
+# Weekly report
+python main.py --mode weekly-report --task "summarize this week's mesh activity"
+```
+
+### A2A server
+
+Crews are also accessible over the Agent-to-Agent protocol:
+
+```bash
+python main.py --mode a2a-server
+# or: python a2a_server.py --port 8000
+```
+
+```bash
+curl -X POST http://localhost:8000 \
+  -H "Content-Type: application/json" \
+  -d '{"skill": "research", "input": "DeFi lending protocols"}'
+```
+
+Available A2A skills: `research`, `code-review`, `data-analysis`, `build-project`, `grant-hunt`, `content`, `daily-ops`, `enigma-audit`.

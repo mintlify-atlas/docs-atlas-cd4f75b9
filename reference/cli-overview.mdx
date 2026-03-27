@@ -1,0 +1,107 @@
+---
+title: "CLI overview"
+description: "Complete reference for the dof command-line interface — all commands, flags, and installation."
+---
+
+The `dof` CLI is the primary interface for running DOF governance checks, formal verification, benchmarks, and health diagnostics. Every command accepts `--json` for machine-readable output.
+
+## Installation
+
+```bash
+pip install dof-sdk==0.5.0
+```
+
+After installation, the `dof` command is available in your PATH. You can also invoke it as a Python module:
+
+```bash
+python -m dof <command>
+```
+
+## Global flag
+
+<ParamField query="--json" type="flag">
+  Output results as formatted JSON instead of human-readable text. Applies to every subcommand. Useful for scripting and CI pipelines.
+
+  Because `--json` is a global flag, it must be placed **before** the subcommand:
+
+  ```bash
+  dof --json verify "Bitcoin was created in 2009"   # correct
+  dof verify "Bitcoin was created in 2009" --json   # incorrect
+  ```
+</ParamField>
+
+## Commands
+
+| Command | Description |
+|---------|-------------|
+| `dof verify <text>` | Run all 3 governance layers: Constitution + AST + DataOracle |
+| `dof verify-code <code>` | AST static analysis on code only |
+| `dof check-facts <text>` | DataOracle fact-checking only |
+| `dof prove` | Run Z3 formal verification of all theorems |
+| `dof verify-states` | Z3 state transition invariant verification |
+| `dof verify-hierarchy` | Z3 hierarchy enforcement verification |
+| `dof benchmark` | Run adversarial benchmark suite |
+| `dof privacy` | Run privacy leak benchmark |
+| `dof health` | Show component availability status |
+| `dof regression-baseline` | Capture current state as regression baseline |
+| `dof regression-check` | Compare current state against saved baseline |
+| `dof regression-history` | Show regression report history |
+| `dof version` | Show installed SDK version |
+
+## Help
+
+Run `dof --help` to see the top-level listing:
+
+```bash
+dof --help
+```
+
+```
+usage: dof [-h] [--json]
+           {verify,verify-code,check-facts,prove,benchmark,privacy,health,
+            verify-states,verify-hierarchy,regression-baseline,
+            regression-check,regression-history,version}
+           ...
+
+DOF — Deterministic Observability Framework CLI
+
+optional arguments:
+  -h, --help   show this help message and exit
+  --json       Output as JSON
+
+Available commands:
+  verify              Run Constitution + AST + DataOracle
+  verify-code         AST verification on code
+  check-facts         DataOracle fact-checking
+  prove               Run Z3 formal verification
+  benchmark           Run adversarial benchmark
+  privacy             Run privacy benchmark
+  health              Show component status
+  verify-states       Z3 state transition verification
+  verify-hierarchy    Z3 hierarchy enforcement verification
+  regression-baseline Capture regression baseline
+  regression-check    Compare vs baseline (exit 1 if regressions)
+  regression-history  Show regression report history
+  version             Show version
+```
+
+## Command groups
+
+<CardGroup cols={2}>
+  <Card title="dof verify" icon="shield-check" href="/reference/cli-verify">
+    Run Constitution, AST, and DataOracle checks on text and code.
+  </Card>
+  <Card title="dof prove and verify" icon="function" href="/reference/cli-prove">
+    Z3 formal verification, state invariants, hierarchy, and regression tracking.
+  </Card>
+  <Card title="dof benchmark and privacy" icon="chart-bar" href="/reference/cli-benchmark">
+    Adversarial benchmark, privacy leak detection, health checks, and version.
+  </Card>
+</CardGroup>
+
+## Exit codes
+
+| Code | Meaning |
+|------|---------|
+| `0` | All checks passed |
+| `1` | One or more checks failed, invariants not PROVEN, or regressions detected |

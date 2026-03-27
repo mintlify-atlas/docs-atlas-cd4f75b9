@@ -1,97 +1,80 @@
 ---
-title: "Introduction"
-description: "Welcome to the new home for your documentation"
+title: "DOF-MESH"
+description: "Deterministic Observability Framework — formal governance, Z3-verified multi-agent AI mesh with cryptographic attestation."
 ---
 
-## Setting up
+DOF-MESH is a governance framework for multi-agent AI systems. It mathematically verifies that autonomous agents behave correctly — without trusting another LLM to decide. Route tasks across 8+ AI providers, enforce deterministic governance rules, and scale your mesh to zero cost during idle cycles.
 
-Get your documentation site up and running in minutes.
-
-<Card
-  title="Start here"
-  icon="rocket"
-  href="/quickstart"
-  horizontal
->
-  Follow our three step quickstart guide.
-</Card>
-
-## Make it yours
-
-Design a docs site that looks great and empowers your users.
-
-<Columns cols={2}>
-  <Card
-    title="Edit locally"
-    icon="pen-to-square"
-    href="/development"
-  >
-    Edit your docs locally and preview them in real time.
+<CardGroup cols={2}>
+  <Card title="Quick Start" icon="rocket" href="/quickstart">
+    Get DOF-MESH running in minutes with your first verified agent call.
   </Card>
-  <Card
-    title="Customize your site"
-    icon="palette"
-    href="/essentials/settings"
-  >
-    Customize the design and colors of your site to match your brand.
+  <Card title="Architecture" icon="diagram-project" href="/concepts/architecture">
+    Understand the mesh topology, orchestration layers, and governance stack.
   </Card>
-    <Card
-    title="Set up navigation"
-    icon="map"
-    href="/essentials/navigation"
-  >
-    Organize your docs to help users find what they need and succeed with your product.
+  <Card title="CLI Reference" icon="terminal" href="/reference/cli-overview">
+    Full reference for all `dof` commands — verify, prove, benchmark, and more.
   </Card>
-  <Card
-    title="API documentation"
-    icon="terminal"
-    href="/api-reference/introduction"
-  >
-    Auto-generate API documentation from OpenAPI specifications.
+  <Card title="Python API" icon="python" href="/reference/api-quick">
+    Drop-in Python functions for governance checks, Z3 proofs, and mesh control.
   </Card>
-</Columns>
+</CardGroup>
 
-## Create beautiful pages
+## What DOF-MESH does
 
-Everything you need to create world-class documentation.
+DOF-MESH wraps your AI agents in a 7-layer deterministic governance stack. Every output is checked against constitutional rules, AST-verified for code safety, and formally proven with Z3 — all without ever asking another LLM to judge.
 
-<Columns cols={2}>
-  <Card
-    title="Write with MDX"
-    icon="pen-fancy"
-    href="/essentials/markdown"
-  >
-    Use MDX to style your docs pages.
+<CardGroup cols={3}>
+  <Card title="7-Layer Governance" icon="shield-halved" href="/concepts/governance-layers">
+    Constitution, AST, Supervisor, Adversarial, Memory, Z3, and Oracle layers working in concert.
   </Card>
-  <Card
-    title="Code samples"
-    icon="code"
-    href="/essentials/code"
-  >
-    Add sample code to demonstrate how to use your product.
+  <Card title="Multi-LLM Mesh" icon="network-wired" href="/concepts/mesh-nodes">
+    Route tasks to Cerebras, DeepSeek, SambaNova, NVIDIA, Gemini, Groq, and local models.
   </Card>
-  <Card
-    title="Images"
-    icon="image"
-    href="/essentials/images"
-  >
-    Display images and other media.
+  <Card title="Formal Verification" icon="check-double" href="/concepts/formal-verification">
+    8 state invariants and 42 hierarchy patterns proven with Z3 SMT solver.
   </Card>
-  <Card
-    title="Reusable snippets"
-    icon="recycle"
-    href="/essentials/reusable-snippets"
-  >
-    Write once and reuse across your docs.
+  <Card title="On-Chain Attestations" icon="link" href="/guides/on-chain-attestations">
+    21 attestations on Avalanche C-Chain via DOFValidationRegistry.
   </Card>
-</Columns>
+  <Card title="Auto-Scaling" icon="arrows-up-to-line" href="/guides/autonomous-operations">
+    Hysteresis-based scale up/down with circuit breakers and cost optimization.
+  </Card>
+  <Card title="MCP Server" icon="server" href="/reference/mcp-servers">
+    Expose governance tools to any MCP-compatible client via JSON-RPC 2.0.
+  </Card>
+</CardGroup>
 
-## Need inspiration?
+## Get started in 3 steps
 
-<Card
-  title="See complete examples"
-  icon="stars"
-  href="https://mintlify.com/customers"
->
-  Browse our showcase of exceptional documentation sites.
-</Card>
+<Steps>
+  <Step title="Install the SDK">
+    Install `dof-sdk` from PyPI:
+
+    ```bash
+    pip install dof-sdk==0.5.0
+    ```
+  </Step>
+  <Step title="Run your first governance check">
+    Verify any text or code against DOF constitutional rules:
+
+    ```python
+    from dof.quick import verify
+
+    result = verify("Bitcoin was created in 2009")
+    print(result["status"])   # "pass", "warn", or "blocked"
+    print(result["score"])    # governance score
+    ```
+  </Step>
+  <Step title="Launch the mesh">
+    Start the multi-LLM mesh with all available providers:
+
+    ```bash
+    python3 core/api_node_runner.py --nodes deepseek-coder cerebras-llama gemini-flash local-qwen --daemon
+    ```
+  </Step>
+</Steps>
+
+<Note>
+  DOF-MESH v0.5.0 includes 100 core modules, 3,115 tests, and 8/8 Z3 invariants proven. Security compliance score: **100%**.
+</Note>

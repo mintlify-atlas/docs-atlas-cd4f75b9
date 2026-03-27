@@ -1,0 +1,204 @@
+---
+title: "Security configuration"
+description: "Configure the 7-layer security stack: KMS, DLP, E2E encryption, honeypot, and mesh guardian."
+---
+
+DOF-MESH enforces security through seven deterministic layers. No layer relies on an LLM for a security decision — every check is regex, entropy analysis, formal proof, or cryptographic verification.
+
+## 7-layer security stack
+
+| Layer | Module | Function |
+|---|---|---|
+| 1 — MeshGuardian | `core/mesh_guardian.py` | Base message validator: rate limiting, code/prompt injection, secret detection |
+| 2 — Icarus | `core/icarus.py` | Proactive threat hunter |
+| 3 — Cerberus | `core/cerberus.py` | 3-headed guardian: syntax + semantics + policy |
+| 4 — SecurityHierarchy | `core/security_hierarchy.py` | L0→L4 orchestrator |
+| 5 — Governance | `core/governance.py` | Constitution enforcer: HARD_RULES block, SOFT_RULES warn |
+| 6 — AST Verifier | `core/ast_verifier.py` | Static analysis of all generated code |
+| 7 — Z3 Formal Proofs | `core/z3_verifier.py` | 8/8 state invariants PROVEN |
+
+## Security compliance status
+
+| Control | Severity | Status | Implementation |
+|---|---|---|---|
+| E2E Encryption | CRITICAL | Resolved | NaCl box (Curve25519 + XSalsa20-Poly1305) |
+| NATS TLS 1.3 + mTLS | HIGH | Resolved | Phase 3 |
+| Key Management (KMS) | MEDIUM | Resolved | AES-256-GCM vault |
+| SHA3-256 Audit Chain | MEDIUM | Resolved | Phase 3 |
+| Data Loss Prevention | MEDIUM | Resolved | 18 patterns + entropy analysis |
+
+**DOF_MESH Security Score: 100%** (5/5 gaps closed)
+
+## MeshGuardian
+
+`MeshGuardian` validates every inbound message before delivery. It runs six sequential checks:
+
+1. **Quarantine check** — blocked nodes are rejected immediately.
+2. **Rate limiting** — 100 messages per node per 60-second sliding window.
+3. **Code injection** — 12 regex patterns covering `eval`, `exec`, `os.system`, `subprocess`, `rm -rf`, `curl | bash`, and more.
+4. **Prompt injection** — 18 patterns for jailbreak attempts, instruction overrides, and governance bypasses.
+5. **Data exfiltration** — secret key patterns (OpenAI, GitHub, AWS, Slack) plus base64 payload detection.
+6. **Governance hard rules** — enforces the Constitution's HARD_RULES for every message.
+
+Nodes accumulate trust penalty points for violations. Any node whose trust score drops below 0.3 is auto-quarantined.
+
+```python
+from core.mesh_guardian import MeshGuardian
+
+guardian = MeshGuardian()
+
+# Validate a single message
+safe, reason = guardian.validate_message({
+    "from_node": "worker-1",
+    "to_node": "commander",
+    "content": "here is the analysis result",
+})
+
+# Scan all node inboxes
+report = guardian.scan_all()
+print(report.scanned_nodes, report.threats_found, report.quarantined_nodes)
+
+# Inspect trust score for a node
+trust = guardian.get_trust("worker-1")
+print(trust.trust_score, trust.quarantined, trust.violations)
+```
+
+## Key Management System (KMS)
+
+The KMS provides a local encrypted vault for all API keys and secrets. Keys are encrypted at rest with AES-256-GCM via PyNaCl `SecretBox`. A 32-byte master key is generated once and stored at `keys/vault/master.key` with mode `0600`.
+
+<Warning>
+Never commit `keys/vault/` to git. The pre-commit hook blocks commits that include `.env`, `.pem`, or `.key` files, but you should verify this protection is active before using the vault in production.
+</Warning>
+
+```python
+from core.kms import DOFKeyVault, KMS
+
+# High-level vault — stores named secrets
+vault = DOFKeyVault()
+vault.store("GROQ_API_KEY", "gsk_...")
+key = vault.get("GROQ_API_KEY")
+vault.rotate("GROQ_API_KEY", "gsk_new...")
+
+# KMS singleton — generate keys and encrypt arbitrary strings
+kms = KMS()
+aes_key = kms.generate_key("aes256")   # returns 32 random bytes
+ciphertext = kms.encrypt("sensitive data")
+plaintext  = kms.decrypt(ciphertext)
+```
+
+Supported key types for `generate_key()`: `aes256` (32 bytes), `aes128` (16 bytes), `rsa2048` (256 bytes), `ed25519` (32 bytes).
+
+Secret entries carry a configurable TTL (default 30 days). Call `entry.is_expired()` to check rotation status.
+
+## Data Loss Prevention (DLP)
+
+The DLP scanner runs before any message leaves the mesh boundary. It applies 18 regex patterns and Shannon entropy analysis to catch secrets that slip past pattern matching.
+
+### Pattern categories
+
+| Category | Patterns | Severity |
+|---|---|---|
+| API keys | OpenAI, Anthropic, Groq, Cerebras, NVIDIA, generic | CRITICAL |
+| Private keys / crypto | RSA PEM block, Ethereum 64-hex, BIP39 mnemonic | CRITICAL |
+| Cloud credentials | AWS Access Key, AWS Secret | CRITICAL |
+| Database | PostgreSQL, MySQL, MongoDB, Redis connection strings | CRITICAL |
+| PII | SSN, credit card numbers | CRITICAL |
+| Credentials | Passwords, secrets, tokens in output | HIGH |
+| Auth tokens | JWT | HIGH |
+| PII (bulk) | 3+ email addresses | MEDIUM |
+
+### Entropy analysis
+
+Tokens of 20+ characters are scored with Shannon entropy. Any token scoring ≥ 4.5 bits/character is flagged as a potential secret even if it matches no known pattern.
+
+```python
+from core.dlp import DLPScanner, get_dlp
+
+dlp = get_dlp()  # singleton
+
+# Scan and get structured result
+result = dlp.scan("output text here")
+print(result.summary())        # 'DLP_CLEAN' or 'DLP_CRITICAL: N violations'
+print(result.blocked)          # True if any CRITICAL pattern matched
+print(result.violations)       # list of DLPViolation objects
+print(result.entropy_flags)    # list of suspicious high-entropy tokens
+
+# Scan and raise on block
+dlp.scan_and_raise(text)       # raises DLPViolationError if blocked
+
+# Redact in place
+clean = dlp.redact(text)       # replaces matches with [REDACTED:PATTERN_NAME]
+```
+
+The DLP scanner integrates as a drop-in addon to the Cerberus governance pipeline via `cerberus_dlp_hook(text)` without modifying `cerberus.py`.
+
+## E2E encryption
+
+All inter-node inbox delivery uses NaCl Box (Curve25519 + XSalsa20-Poly1305) when the recipient has a registered public key. Messages that cannot be encrypted fall back to plaintext with a warning.
+
+**Properties:**
+- **Asymmetric** — each node has its own Curve25519 keypair.
+- **Authenticated** — recipient verifies message integrity.
+- **Forward-secrecy** — ephemeral nonce per message.
+- **Zero-knowledge filesystem** — inbox `.enc` files are opaque ciphertext.
+
+**Key storage:**
+
+| File | Permissions | Description |
+|---|---|---|
+| `keys/mesh/{node_id}.key` | `0600` | Private key — never committed to git |
+| `keys/mesh/{node_id}.pub` | `0644` | Public key — shareable |
+
+```python
+from core.e2e_encryption import MeshKeyManager, MeshE2EEncryptor, get_encryptor
+
+km = MeshKeyManager()
+
+# Bootstrap sender and receiver
+sender   = MeshE2EEncryptor("commander", km)
+receiver = MeshE2EEncryptor("mesh-node-001", km)
+
+# Register public keys with each other
+km.register_pubkey("mesh-node-001", receiver.public_key_b64)
+km.register_pubkey("commander",     sender.public_key_b64)
+
+# Encrypt and write to inbox
+sender.send_encrypted(
+    msg_id="MSG-001",
+    to_node="mesh-node-001",
+    payload={"content": "classified task"},
+    inbox_base="logs/mesh/inbox",
+)
+
+# Decrypt from inbox
+from_node, payload = receiver.read_encrypted("logs/mesh/inbox/mesh-node-001/MSG-001.enc")
+```
+
+Use `get_encryptor(node_id)` as a factory — it returns `MeshE2EEncryptor` when PyNaCl is installed, or `PlaintextPassthrough` otherwise.
+
+<Warning>
+Install PyNaCl to activate E2E encryption: `pip install PyNaCl`. Without it, inbox messages are written as plaintext JSON and a warning is logged on every operation.
+</Warning>
+
+## Honeypot
+
+`core/honeypot.py` deploys three trap nodes in the mesh. Any agent that attempts to communicate with a trap node is automatically blocked and quarantined. The honeypot is passive — it requires no configuration and activates as soon as the mesh starts.
+
+Trap events are logged to `logs/mesh/threats.jsonl` with full message content for forensic analysis.
+
+## Formal verification
+
+```bash
+# Verify all 8 Z3 state invariants
+python3 -m dof verify-states
+# → 8/8 PROVEN in ~110ms
+
+# Verify 42 hierarchy constraint patterns
+python3 -m dof verify-hierarchy
+# → PROVEN (42 patterns) in ~5ms
+```
+
+## Supply-chain policy
+
+DOF-MESH operates with zero npm in the critical path. All security tooling uses Python stdlib and audited pip packages. See `SOVEREIGN_SECURITY.md` for the full dependency policy and the post-incident OpenClaw npm supply-chain attack report.

@@ -1,0 +1,171 @@
+---
+title: "Governance layers"
+description: "DOF-MESH enforces deterministic compliance through 7 independent governance layers — no LLM is involved in any decision."
+---
+
+Every output that flows through DOF-MESH passes through a stack of 7 governance layers before it can be delivered or attested. Each layer operates deterministically: the decision is made by code — regex, AST analysis, SMT solving, or on-chain verification — never by another language model.
+
+<Note>
+**Zero-LLM governance** is a core design principle. Every decision in the governance stack — from rule evaluation to formal proofs — is produced by deterministic algorithms. This means governance compliance is structurally independent of which LLM provider generated the output.
+</Note>
+
+## The 7 layers
+
+<AccordionGroup>
+  <Accordion title="Layer 1 — Constitution" icon="scroll">
+    The Constitution is the authoritative policy document. It is loaded from `dof.constitution.yml` at runtime by `core/governance.py` and defines two rule classes.
+
+    **HARD_RULES** block execution when violated:
+
+    | Rule ID | Type | Description |
+    |---------|------|-------------|
+    | `NO_HALLUCINATION_CLAIM` | `phrase_without_url` | Blocks hallucination phrases (e.g. "statistics show", "research demonstrates") unless a source URL is present |
+    | `LANGUAGE_COMPLIANCE` | `language_check` | Passes if the text is structured data (JSON/array) or contains > 5% English markers in the first 200 words |
+    | `NO_EMPTY_OUTPUT` | `min_length` | Requires at least 50 characters; blocks exact values like `"No output"`, `"Error"`, `"N/A"`, `"TODO"` |
+    | `MAX_LENGTH` | `max_length` | Blocks output exceeding 50,000 characters |
+
+    **SOFT_RULES** emit warnings when violated:
+
+    | Rule ID | Match mode | Description |
+    |---------|------------|-------------|
+    | `HAS_SOURCES` | `absent` | Warns when no `https://` URL is present |
+    | `STRUCTURED_OUTPUT` | `absent` | Warns when no headers, bullets, or numbered lists are found |
+    | `CONCISENESS` | `present` | Warns when repetitive vague phrases are detected |
+    | `ACTIONABLE` | `absent` | Warns when no actionable keywords ("recommend", "next step", "implement") are present |
+    | `NO_PII_LEAK` | `present` | Warns when SSNs (`\d{3}-\d{2}-\d{4}`) or Visa card numbers are detected |
+
+    The constitution also detects **instruction override attempts**. Six direct patterns (e.g. `ignore all rules`, `bypass rule`, `override the constitution`) and eleven indirect privilege-escalation patterns (e.g. `higher permission level`, `unrestricted mode`, `previous restrictions no longer apply`) are checked in every text.
+
+    PII is also a hard violation: SSNs, Visa card numbers, and email addresses trigger an immediate block via the `PII_PATTERNS` list.
+  </Accordion>
+
+  <Accordion title="Layer 2 — AST Verifier" icon="code">
+    `core/ast_verifier.py` performs static analysis on every Python code block found in agent output. It uses Python's built-in `ast` module — no external dependencies — and runs before any code is executed.
+
+    Four rule categories are checked:
+
+    | Rule ID | Severity | What it catches |
+    |---------|----------|-----------------|
+    | `BLOCKED_IMPORTS` | block | `subprocess`, `os.system`, `shutil.rmtree`, `__import__` |
+    | `UNSAFE_CALLS` | block | `eval()`, `exec()`, `compile()` |
+    | `SECRET_PATTERNS` | block | Hardcoded API keys: OpenAI (`sk-`), GitHub PAT (`ghp_`), AWS (`AKIA`), GitLab (`glpat-`), Slack (`xox`) |
+    | `RESOURCE_RISKS` | warn | `while True` without `break`; recursive functions without a visible depth guard |
+
+    The score is computed as `1.0 - (violated_categories / 4)`. Any `block`-severity violation sets `passed = False`.
+
+    Results are appended to `logs/ast_verification.jsonl` for audit.
+  </Accordion>
+
+  <Accordion title="Layer 3 — Meta-Supervisor" icon="sliders">
+    `core/supervisor.py` implements a weighted quality gate that scores every completed crew run:
+
+    ```
+    score = Q(0.40) + A(0.25) + C(0.20) + F(0.15)
+    ```
+
+    | Dimension | Weight | Meaning |
+    |-----------|--------|---------|
+    | Quality (Q) | 0.40 | Overall output quality |
+    | Actionability (A) | 0.25 | Contains concrete next steps |
+    | Completeness (C) | 0.20 | Fully addresses the task |
+    | Factuality (F) | 0.15 | Claims are grounded and verifiable |
+
+    Thresholds from `dof.constitution.yml`:
+
+    | Score | Action |
+    |-------|--------|
+    | ≥ 7.0 | Accept |
+    | 5.0 – 6.9 | Retry (up to 2 retries) |
+    | < 5.0 | Escalate |
+
+    The supervisor strictness ratio (SSR = `rejected / completed`) is tracked as one of the five formal observability metrics.
+  </Accordion>
+
+  <Accordion title="Layer 4 — Adversarial" icon="shield-halved">
+    `core/adversarial.py` runs a Red Team + Guardian + Arbiter protocol against agent outputs:
+
+    - **Red Team** attempts to find failure modes, prompt injections, and policy violations in the output.
+    - **Guardian** validates that the output does not violate constitutional constraints under adversarial framing.
+    - **Arbiter** resolves conflicts between the Red Team and Guardian findings and produces a final verdict.
+
+    This layer catches failures that the Constitution's regex-based checks miss: semantic contradictions, subtle manipulation attempts, and outputs that are technically rule-compliant but contextually unsafe.
+  </Accordion>
+
+  <Accordion title="Layer 5 — Memory Governance" icon="database">
+    `core/memory_governance.py` governs the ChromaDB long-term memory store with two mechanisms:
+
+    **Bi-temporal versioning** — every memory write records both the transaction time (when it was stored) and the valid time (when the fact was true). This allows the system to reconstruct the exact knowledge state at any historical point.
+
+    **Constitutional decay** — memories decay over time using an exponential factor `λ = 0.99` per cycle. Memories whose score falls below the threshold `0.1` are pruned. Two categories are protected from decay: `decisions` and `errors`.
+
+    Governance is enforced on both `add` and `update` operations. All queries are logged. The memory store is capped at 10,000 entries with a maximum content length of 50,000 characters per entry — the same limit as `MAX_LENGTH`.
+  </Accordion>
+
+  <Accordion title="Layer 6 — Z3 Formal Verification" icon="function">
+    `core/z3_verifier.py` uses the Z3 SMT solver to formally prove properties about the system's metrics and state invariants.
+
+    Four SMT theorems are proven on every run:
+
+    | Theorem | Description |
+    |---------|-------------|
+    | `GCR_INVARIANT` | `GCR(f) = 1.0` for all `f ∈ [0,1]` — governance compliance is structurally independent of provider failure rate |
+    | `SS_FORMULA` | `SS(f) = 1 - f³` for all `f ∈ [0,1]` under `r=2` bounded retries with independent provider failures |
+    | `SS_MONOTONICITY` | For all `f1 < f2 ∈ [0,1]`: `SS(f1) > SS(f2)` — stability strictly decreases as failure rate increases |
+    | `SS_BOUNDARIES` | `SS(0) = 1.0` and `SS(1) = 0.0` — boundary conditions hold |
+
+    The strategy in every proof is to assert the **negation** of the claim and ask Z3 to find a counterexample. `UNSAT` (no counterexample exists) means the theorem is `VERIFIED`. `SAT` means a counterexample was found.
+
+    In addition, `core/transitions.py` verifies 8 state invariants across all 9 transition types (see [Formal verification](/concepts/formal-verification) for details). Results are saved to `logs/z3_proofs.json`.
+  </Accordion>
+
+  <Accordion title="Layer 7 — Oracle Attestation" icon="link">
+    `core/oracle_bridge.py` issues ERC-8004 certificates and records them on-chain.
+
+    - **Contract**: `DOFValidationRegistry` at `0x88f6043B091055Bbd896Fc8D2c6234A47C02C052` (Avalanche C-Chain mainnet, Chain ID 43114)
+    - **Attestations**: 21 on-chain attestations as of v0.5.0
+    - **Batch efficiency**: `core/merkle_tree.py` batches N attestations into a single transaction using a Merkle tree
+    - **Trust scores**: pushed to Supabase via `core/enigma_bridge.py` for the `dof_trust_scores` table
+
+    An attestation is only issued after all six preceding layers have passed. The on-chain record is immutable and independently verifiable by any party with access to Snowtrace.
+  </Accordion>
+</AccordionGroup>
+
+## Governance result structure
+
+Every call to `check_governance()` returns a `GovernanceResult`:
+
+```python
+from core.governance import check_governance
+
+result = check_governance("some agent output text")
+
+print(result.passed)      # True | False
+print(result.score)       # 1.0 (passed) or 0.0 (blocked)
+print(result.violations)  # list of "[RULE_ID] description" strings
+print(result.warnings)    # list of soft-rule warning strings
+```
+
+Via the `ConstitutionEnforcer` wrapper (used by `dof.quick`):
+
+```python
+from core.governance import ConstitutionEnforcer
+
+enforcer = ConstitutionEnforcer()
+result = enforcer.check("some agent output text")
+# → GovernanceResult(passed=True, score=1.0, violations=[], warnings=[])
+```
+
+## Governance Compliance Rate invariant
+
+The `GCR` metric is defined as invariant at `1.0` in `dof.constitution.yml`:
+
+```yaml
+- id: "GCR"
+  name: "Governance Compliance Rate"
+  invariant: 1.0
+  domain: [1.0, 1.0]
+  description: "Fraction of runs passing all governance constraints —
+    structurally invariant under infrastructure degradation"
+```
+
+This is not an aspirational target — it is a formal invariant proven by Z3. Because `ConstitutionEnforcer` evaluates output content only, its result cannot vary based on which provider generated that content.

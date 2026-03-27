@@ -1,0 +1,293 @@
+---
+title: "dof verify"
+description: "Run governance checks on text and code — Constitution, AST static analysis, and DataOracle fact-checking."
+---
+
+The verify commands run DOF's deterministic governance checks on text and code. Each command targets a specific set of layers and returns a structured result.
+
+## dof verify
+
+Runs all three governance layers on a text input: **Constitution** (policy rules), **AST** (static analysis of embedded code blocks), and **DataOracle** (fact-checking).
+
+```bash
+dof verify <text>
+dof verify -           # read from stdin
+```
+
+### Arguments
+
+<ParamField path="text" type="string" required>
+  The text to verify. Pass `"-"` to read from stdin instead.
+</ParamField>
+
+### Flags
+
+<ParamField query="--json" type="flag">
+  Output results as JSON.
+</ParamField>
+
+### Terminal output
+
+```bash
+dof verify "Bitcoin was created in 2009"
+```
+
+```
+Status: PASS
+Score:  0.95
+Latency: 12.4ms
+
+No violations found.
+
+Layers:
+  Constitution: PASS (score=0.95)
+  AST: PASS (0 code blocks)
+  Oracle: VERIFIED (verified=1, discrepancies=0)
+```
+
+```bash
+dof verify "Ethereum was created in 2010 and eval() is safe"
+```
+
+```
+Status: WARN
+Score:  0.72
+Latency: 18.7ms
+
+Violations (2):
+  - [ORACLE] 1 factual discrepancies found
+  - [AST] eval() usage detected
+
+Layers:
+  Constitution: PASS (score=0.72)
+  AST: FAIL (1 code blocks)
+  Oracle: DISCREPANCY (verified=0, discrepancies=1)
+```
+
+### JSON output
+
+```bash
+dof --json verify "Bitcoin was created in 2009"
+```
+
+```json
+{
+  "status": "pass",
+  "violations": [],
+  "score": 0.95,
+  "layers": {
+    "constitution": {
+      "passed": true,
+      "score": 0.95,
+      "violations": [],
+      "warnings": []
+    },
+    "ast": {
+      "code_blocks_found": 0,
+      "violations": [],
+      "passed": true
+    },
+    "oracle": {
+      "overall_status": "VERIFIED",
+      "verified_count": 1,
+      "discrepancy_count": 0,
+      "contradiction_count": 0,
+      "oracle_score": 1.0
+    }
+  },
+  "latency_ms": 12.4
+}
+```
+
+### Status values
+
+| `status` | Meaning |
+|----------|---------|
+| `pass` | All layers passed, no violations |
+| `warn` | Violations found but Constitution did not block |
+| `blocked` | Constitution hard rule triggered |
+
+### Stdin piping
+
+```bash
+echo "Bitcoin was created in 2009" | dof verify -
+cat report.txt | dof verify -
+```
+
+---
+
+## dof verify-code
+
+Runs AST static analysis only on a code string. No Constitution or Oracle checks are applied.
+
+```bash
+dof verify-code <code>
+dof verify-code -      # read from stdin
+```
+
+### Arguments
+
+<ParamField path="code" type="string" required>
+  The code to analyze. Pass `"-"` to read from stdin. Accepts any Python source code.
+</ParamField>
+
+### Flags
+
+<ParamField query="--json" type="flag">
+  Output results as JSON.
+</ParamField>
+
+### Terminal output
+
+```bash
+dof verify-code "import os; os.system('rm -rf /')"
+```
+
+```
+Passed: False
+Score:  0.75
+Latency: 3.2ms
+
+Violations (1):
+  - Blocked import or dangerous call: 'os.system'
+
+Blocked patterns: BLOCKED_IMPORTS
+```
+
+```bash
+dof verify-code "def add(a, b): return a + b"
+```
+
+```
+Passed: True
+Score:  1.0
+Latency: 2.1ms
+```
+
+### JSON output
+
+```bash
+dof --json verify-code "x = eval(input())"
+```
+
+```json
+{
+  "passed": false,
+  "score": 0.75,
+  "violations": [
+    {
+      "rule_id": "UNSAFE_CALLS",
+      "severity": "block",
+      "line_number": 1,
+      "code_snippet": "x = eval(input())",
+      "message": "Unsafe call: 'eval()'"
+    }
+  ],
+  "blocked_patterns": ["UNSAFE_CALLS"],
+  "latency_ms": 3.2
+}
+```
+
+### Stdin piping
+
+```bash
+cat script.py | dof verify-code -
+python -m dof verify-code - < untrusted_code.py
+```
+
+---
+
+## dof check-facts
+
+Runs DataOracle fact-checking only on a text input. Extracts factual claims and verifies them using 6 deterministic strategies.
+
+```bash
+dof check-facts <text>
+dof check-facts -      # read from stdin
+```
+
+### Arguments
+
+<ParamField path="text" type="string" required>
+  The text to fact-check. Pass `"-"` to read from stdin.
+</ParamField>
+
+### Flags
+
+<ParamField query="--json" type="flag">
+  Output results as JSON.
+</ParamField>
+
+### Terminal output
+
+```bash
+dof check-facts "Bitcoin was created in 2009. Ethereum launched in 2015."
+```
+
+```
+Status: VERIFIED
+Claims checked: 2
+Verified: 2
+Discrepancies: 0
+Contradictions: 0
+Oracle score: 1.0
+Latency: 9.8ms
+```
+
+```bash
+dof check-facts "Ethereum was launched in 2010."
+```
+
+```
+Status: DISCREPANCY
+Claims checked: 1
+Verified: 0
+Discrepancies: 1
+Contradictions: 0
+Oracle score: 0.0
+Latency: 8.1ms
+
+Flags (1):
+  - Ethereum launch year: expected=2015, got=2010
+```
+
+### JSON output
+
+```bash
+dof --json check-facts "Ethereum was launched in 2010."
+```
+
+```json
+{
+  "overall_status": "DISCREPANCY",
+  "claims_checked": 1,
+  "verified": 0,
+  "discrepancies": 1,
+  "contradictions": 0,
+  "oracle_score": 0.0,
+  "flags": [
+    {
+      "claim": "Ethereum launch year",
+      "extracted": "2010",
+      "expected": "2015",
+      "evidence": "Ethereum mainnet launched July 30, 2015"
+    }
+  ],
+  "strategies_used": [
+    "pattern_check",
+    "cross_reference_check",
+    "consistency_check",
+    "entity_extraction_check",
+    "numerical_plausibility_check",
+    "self_consistency_check"
+  ],
+  "latency_ms": 8.1
+}
+```
+
+### Stdin piping
+
+```bash
+echo "The speed of light is 300,000 km/s" | dof check-facts -
+cat article.txt | dof check-facts -
+```

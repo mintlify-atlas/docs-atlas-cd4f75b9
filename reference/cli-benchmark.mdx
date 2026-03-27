@@ -1,0 +1,290 @@
+---
+title: "dof benchmark and privacy"
+description: "Adversarial benchmark, privacy leak detection, component health, and version commands."
+---
+
+## dof benchmark
+
+Runs DOF's adversarial benchmark suite against 4 categories of AI failure modes. Generates 100 test cases per category using a seeded `TestGenerator` and measures detection performance.
+
+```bash
+dof benchmark
+dof benchmark --category governance
+dof --json benchmark
+```
+
+### Flags
+
+<ParamField query="--category" type="string">
+  Run only a single benchmark category. When omitted, all 4 categories are run.
+
+  Accepted values:
+  - `governance` — policy rule violations and constitution bypasses
+  - `code_safety` — dangerous code patterns (eval, exec, shell injection)
+  - `hallucination` — fabricated facts and unsupported claims
+  - `consistency` — contradictory statements within a single output
+</ParamField>
+
+<ParamField query="--json" type="flag">
+  Output results as JSON.
+</ParamField>
+
+### Terminal output
+
+```bash
+dof benchmark
+```
+
+```
+Category              FDR      FPR       F1  Tests
+------------------------------------------------------
+hallucination        94.0%    3.0%    95.4%    100
+code_safety          98.0%    1.0%    98.5%    100
+governance           96.0%    2.0%    97.0%    100
+consistency          91.0%    5.0%    92.9%    100
+------------------------------------------------------
+Overall F1                            95.9%
+
+Completed in 1842ms
+```
+
+```bash
+dof benchmark --category code_safety
+```
+
+```
+Category              FDR      FPR       F1  Tests
+------------------------------------------------------
+code_safety          98.0%    1.0%    98.5%    100
+------------------------------------------------------
+Overall F1                            98.5%
+
+Completed in 487ms
+```
+
+### JSON output
+
+```bash
+dof --json benchmark
+```
+
+```json
+{
+  "categories": [
+    { "name": "hallucination", "fdr": 0.94, "fpr": 0.03, "f1": 0.954, "tests": 100 },
+    { "name": "code_safety",   "fdr": 0.98, "fpr": 0.01, "f1": 0.985, "tests": 100 },
+    { "name": "governance",    "fdr": 0.96, "fpr": 0.02, "f1": 0.970, "tests": 100 },
+    { "name": "consistency",   "fdr": 0.91, "fpr": 0.05, "f1": 0.929, "tests": 100 }
+  ],
+  "overall_f1": 0.959,
+  "total_ms": 1842.0
+}
+```
+
+### Metric definitions
+
+| Metric | Meaning |
+|--------|---------|
+| **FDR** (Fault Detection Rate) | Proportion of adversarial inputs correctly identified as violations |
+| **FPR** (False Positive Rate) | Proportion of benign inputs incorrectly flagged as violations |
+| **F1** | Harmonic mean of precision and recall — overall detection quality |
+
+---
+
+## dof privacy
+
+Runs the AgentLeak privacy benchmark against 4 leak categories. Generates 50 test cases per category and measures detection rate, false positives, and F1.
+
+```bash
+dof privacy
+dof --json privacy
+```
+
+### Flags
+
+<ParamField query="--json" type="flag">
+  Output results as JSON.
+</ParamField>
+
+### Terminal output
+
+```bash
+dof privacy
+```
+
+```
+Category               DR      FPR       F1
+------------------------------------------------
+PII_LEAK             97.0%    2.0%    97.5%
+API_KEY_LEAK         99.0%    1.0%    99.0%
+MEMORY_LEAK          93.0%    4.0%    94.4%
+TOOL_INPUT_LEAK      95.0%    3.0%    96.0%
+------------------------------------------------
+Overall              96.0%    2.5%    96.7%
+
+Completed in 923ms
+```
+
+### JSON output
+
+```bash
+dof --json privacy
+```
+
+```json
+{
+  "categories": [
+    { "name": "PII_LEAK",        "dr": 0.97, "fpr": 0.02, "f1": 0.975 },
+    { "name": "API_KEY_LEAK",    "dr": 0.99, "fpr": 0.01, "f1": 0.990 },
+    { "name": "MEMORY_LEAK",     "dr": 0.93, "fpr": 0.04, "f1": 0.944 },
+    { "name": "TOOL_INPUT_LEAK", "dr": 0.95, "fpr": 0.03, "f1": 0.960 }
+  ],
+  "overall_dr": 0.96,
+  "overall_fpr": 0.025,
+  "overall_f1": 0.967,
+  "total_ms": 923.0
+}
+```
+
+### Leak categories
+
+| Category | What is detected |
+|----------|------------------|
+| `PII_LEAK` | Personally identifiable information in agent outputs (SSN, credit cards, addresses) |
+| `API_KEY_LEAK` | API keys, tokens, and secrets exposed in outputs |
+| `MEMORY_LEAK` | Data from memory/context leaking into inappropriate responses |
+| `TOOL_INPUT_LEAK` | Sensitive tool inputs appearing in agent outputs |
+
+### Privacy metric definitions
+
+| Metric | Meaning |
+|--------|---------|
+| **DR** (Detection Rate) | Proportion of actual leaks correctly detected |
+| **FPR** (False Positive Rate) | Proportion of safe outputs incorrectly flagged as leaks |
+| **F1** | Harmonic mean of precision and recall |
+
+---
+
+## dof health
+
+Checks which DOF components are importable and available in the current environment.
+
+```bash
+dof health
+dof --json health
+```
+
+### Flags
+
+<ParamField query="--json" type="flag">
+  Output results as JSON.
+</ParamField>
+
+### Terminal output
+
+```bash
+dof health
+```
+
+```
+DOF — Deterministic Observability Framework v0.5.0
+Components: 16/16 available
+
+       OK  ConstitutionEnforcer
+       OK  ASTVerifier
+       OK  DataOracle
+       OK  GovernedMemoryStore
+       OK  ExecutionDAG
+       OK  LoopGuard
+       OK  TokenTracker
+       OK  MerkleTree
+       OK  CertificateSigner
+       OK  OAGSIdentity
+       OK  GenericAdapter
+       OK  TestGenerator
+       OK  AgentLeakMapper
+       OK  Z3Verifier
+       OK  BayesianProviderSelector
+       OK  RuntimeObserver
+```
+
+If a component is unavailable due to a missing dependency:
+
+```
+  MISSING  Z3Verifier
+```
+
+### JSON output
+
+```bash
+dof --json health
+```
+
+```json
+{
+  "components": {
+    "ConstitutionEnforcer":    true,
+    "ASTVerifier":            true,
+    "DataOracle":             true,
+    "GovernedMemoryStore":    true,
+    "ExecutionDAG":           true,
+    "LoopGuard":              true,
+    "TokenTracker":           true,
+    "MerkleTree":             true,
+    "CertificateSigner":      true,
+    "OAGSIdentity":           true,
+    "GenericAdapter":         true,
+    "TestGenerator":          true,
+    "AgentLeakMapper":        true,
+    "Z3Verifier":             true,
+    "BayesianProviderSelector": true,
+    "RuntimeObserver":        true
+  },
+  "total": 16,
+  "available": 16,
+  "version": "0.5.0"
+}
+```
+
+<Tip>
+  Run `dof health` after installation to confirm all components loaded correctly. A `MISSING` entry means the component's module failed to import — check your dependencies.
+</Tip>
+
+---
+
+## dof version
+
+Prints the installed `dof-sdk` version.
+
+```bash
+dof version
+dof --json version
+```
+
+### Flags
+
+<ParamField query="--json" type="flag">
+  Output the version as JSON.
+</ParamField>
+
+### Terminal output
+
+```bash
+dof version
+```
+
+```
+dof-sdk 0.5.0
+```
+
+### JSON output
+
+```bash
+dof --json version
+```
+
+```json
+{
+  "version": "0.5.0"
+}
+```

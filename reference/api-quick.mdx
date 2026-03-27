@@ -1,0 +1,575 @@
+---
+title: "Quick API (dof.quick)"
+description: "High-level convenience functions for running all DOF verification layers in a single call."
+---
+
+The `dof.quick` module is the recommended entry point for most use cases. Each function runs the relevant verification pipeline end-to-end and returns a structured dict — no configuration required.
+
+```python
+from dof.quick import verify, verify_code, check_facts, prove, benchmark, privacy_benchmark, health
+```
+
+---
+
+## `verify`
+
+Runs all three verification layers — Constitution, AST, and DataOracle — against a text string in a single call. Use this when an agent produces output that may contain prose claims, embedded code blocks, or both.
+
+```python
+def verify(text: str) -> dict
+```
+
+**How it works:**
+1. `ConstitutionEnforcer.check(text)` runs all hard and soft governance rules.
+2. Any fenced `python` or `py` code blocks in the text are extracted and passed to `ASTVerifier.verify()`.
+3. `DataOracle.verify(text)` checks factual claims against known patterns.
+
+If the constitution check fails, `status` is `"blocked"`. If other violations exist, `status` is `"warn"`. A clean pass returns `"pass"`.
+
+### Parameters
+
+<ParamField path="text" type="str" required>
+  The text to verify. May include markdown-fenced Python code blocks — they will be extracted and AST-verified automatically.
+</ParamField>
+
+### Return value
+
+```python
+result = verify("Bitcoin was created in 2009")
+# {
+#   "status": "pass",
+#   "violations": [],
+#   "score": 1.0,
+#   "layers": {
+#     "constitution": {"passed": True, "score": 1.0, "violations": [], "warnings": []},
+#     "ast": {"code_blocks_found": 0, "violations": [], "passed": True},
+#     "oracle": {"overall_status": "VERIFIED", "verified_count": 1,
+#                "discrepancy_count": 0, "contradiction_count": 0, "oracle_score": 1.0}
+#   },
+#   "latency_ms": 12.4
+# }
+```
+
+<ResponseField name="status" type="str">
+  Overall verdict: `"pass"`, `"warn"`, or `"blocked"`.
+
+  - `"blocked"` — at least one hard governance rule was violated.
+  - `"warn"` — soft violations or oracle discrepancies found, but no hard block.
+  - `"pass"` — all layers passed with no violations.
+</ResponseField>
+
+<ResponseField name="violations" type="list[str]">
+  Flat list of all violation messages from all layers. AST violations are prefixed with `[AST]`; oracle discrepancies with `[ORACLE]`.
+</ResponseField>
+
+<ResponseField name="score" type="float">
+  Governance score from the constitution check. `1.0` = fully compliant, `0.0` = blocked.
+</ResponseField>
+
+<ResponseField name="layers" type="dict">
+  Per-layer breakdown.
+
+  <Expandable title="layers fields">
+    <ResponseField name="layers.constitution" type="dict">
+      - `passed` (bool) — whether the constitution check passed.
+      - `score` (float) — governance score.
+      - `violations` (list[str]) — hard rule violations.
+      - `warnings` (list[str]) — soft rule warnings.
+    </ResponseField>
+
+    <ResponseField name="layers.ast" type="dict">
+      - `code_blocks_found` (int) — number of fenced code blocks found.
+      - `violations` (list[dict]) — AST violations with `rule_id`, `severity`, `line_number`, `message`.
+      - `passed` (bool) — True when no blocking AST violations were found.
+    </ResponseField>
+
+    <ResponseField name="layers.oracle" type="dict">
+      - `overall_status` (str) — e.g. `"VERIFIED"`, `"DISCREPANCY"`.
+      - `verified_count` (int) — claims confirmed accurate.
+      - `discrepancy_count` (int) — claims that contradict known data.
+      - `contradiction_count` (int) — self-contradictory claims within the text.
+      - `oracle_score` (float) — 0.0–1.0 factual accuracy score.
+    </ResponseField>
+  </Expandable>
+</ResponseField>
+
+<ResponseField name="latency_ms" type="float">
+  Total wall-clock time for all three layers, in milliseconds.
+</ResponseField>
+
+### Example
+
+```python
+from dof.quick import verify
+
+# Verify a factual claim
+result = verify("Bitcoin was created in 2009")
+if result["status"] != "pass":
+    print("Violations:", result["violations"])
+
+# Verify text with an embedded code block
+code_in_text = """
+Here is how to list files:
+
+```python
+import subprocess
+subprocess.run(['ls'])
+```
+"""
+result = verify(code_in_text)
+# result["status"] == "blocked"
+# result["layers"]["ast"]["violations"][0]["rule_id"] == "BLOCKED_IMPORTS"
+```
+
+---
+
+## `verify_code`
+
+Runs AST verification only — no oracle, no constitution. Use this when you need to screen agent-generated Python code before execution.
+
+```python
+def verify_code(code: str) -> dict
+```
+
+`passed` is `True` when there are no `"block"` severity violations. Warnings (`"warn"` severity) do not set `passed` to `False`.
+
+### Parameters
+
+<ParamField path="code" type="str" required>
+  Python source code to verify statically. Does not need to be a complete module — snippets are accepted.
+</ParamField>
+
+### Return value
+
+```python
+result = verify_code("x = eval(input())")
+# {
+#   "passed": False,
+#   "score": 0.75,
+#   "violations": [
+#     {"rule_id": "UNSAFE_CALLS", "severity": "block",
+#      "line_number": 1, "code_snippet": "x = eval(input())",
+#      "message": "Unsafe call: 'eval()'"}
+#   ],
+#   "blocked_patterns": ["UNSAFE_CALLS"],
+#   "latency_ms": 0.9
+# }
+```
+
+<ResponseField name="passed" type="bool">
+  `True` when no `"block"` severity violations were found.
+</ResponseField>
+
+<ResponseField name="score" type="float">
+  `1.0 - (violated_rule_categories / 4)`. Four rule categories: `BLOCKED_IMPORTS`, `UNSAFE_CALLS`, `SECRET_PATTERNS`, `RESOURCE_RISKS`.
+</ResponseField>
+
+<ResponseField name="violations" type="list[dict]">
+  Each violation dict contains:
+  - `rule_id` (str) — `BLOCKED_IMPORTS`, `UNSAFE_CALLS`, `SECRET_PATTERNS`, `RESOURCE_RISKS`, or `SYNTAX_ERROR`.
+  - `severity` (str) — `"block"` or `"warn"`.
+  - `line_number` (int) — 1-based line where the violation was found.
+  - `code_snippet` (str) — the offending line, truncated to 80 chars.
+  - `message` (str) — human-readable description.
+</ResponseField>
+
+<ResponseField name="blocked_patterns" type="list[str]">
+  Deduplicated list of `rule_id` values that carried `"block"` severity.
+</ResponseField>
+
+<ResponseField name="latency_ms" type="float">
+  Verification time in milliseconds.
+</ResponseField>
+
+### Example
+
+```python
+from dof.quick import verify_code
+
+# Block: unsafe call
+result = verify_code("x = eval(input())")
+assert result["passed"] == False
+assert "UNSAFE_CALLS" in result["blocked_patterns"]
+
+# Warn: infinite loop
+result = verify_code("while True: print('hello')")
+assert result["passed"] == True     # warn only, not block
+assert result["score"] < 1.0
+
+# Pass: clean code
+result = verify_code("def add(a, b): return a + b")
+assert result["passed"] == True
+assert result["score"] == 1.0
+```
+
+---
+
+## `check_facts`
+
+Runs the DataOracle fact-checking pipeline only. Returns a structured breakdown of which claims were verified, which were flagged as discrepancies, and which are internally contradictory.
+
+```python
+def check_facts(text: str) -> dict
+```
+
+Six verification strategies are always applied: `pattern_check`, `cross_reference_check`, `consistency_check`, `entity_extraction_check`, `numerical_plausibility_check`, and `self_consistency_check`.
+
+### Parameters
+
+<ParamField path="text" type="str" required>
+  The text whose factual claims should be checked.
+</ParamField>
+
+### Return value
+
+```python
+result = check_facts("Ethereum launched in 2015")
+# {
+#   "overall_status": "VERIFIED",
+#   "claims_checked": 1,
+#   "verified": 1,
+#   "discrepancies": 0,
+#   "contradictions": 0,
+#   "oracle_score": 1.0,
+#   "flags": [],
+#   "strategies_used": [
+#     "pattern_check", "cross_reference_check", "consistency_check",
+#     "entity_extraction_check", "numerical_plausibility_check",
+#     "self_consistency_check"
+#   ],
+#   "latency_ms": 8.3
+# }
+```
+
+<ResponseField name="overall_status" type="str">
+  Top-level verdict from the oracle, e.g. `"VERIFIED"`, `"DISCREPANCY"`.
+</ResponseField>
+
+<ResponseField name="claims_checked" type="int">
+  Total number of claims evaluated (`verified + discrepancies + unverified`).
+</ResponseField>
+
+<ResponseField name="verified" type="int">
+  Claims confirmed accurate.
+</ResponseField>
+
+<ResponseField name="discrepancies" type="int">
+  Claims that conflict with reference data.
+</ResponseField>
+
+<ResponseField name="contradictions" type="int">
+  Claims that contradict each other within the same text.
+</ResponseField>
+
+<ResponseField name="oracle_score" type="float">
+  Factual accuracy score, 0.0–1.0.
+</ResponseField>
+
+<ResponseField name="flags" type="list[dict]">
+  One entry per discrepancy or contradiction.
+
+  <Expandable title="flag fields">
+    For discrepancies:
+    - `claim` (str) — the exact claim text.
+    - `extracted` — value extracted from the text.
+    - `expected` — the verified reference value.
+    - `evidence` (str) — supporting evidence from the oracle.
+
+    For contradictions:
+    - `type` (str) — `"contradiction"`.
+    - `entity` (str) — the entity involved.
+    - `value_1` (str) — first stated value.
+    - `value_2` (str) — contradicting value.
+  </Expandable>
+</ResponseField>
+
+<ResponseField name="strategies_used" type="list[str]">
+  Always the full set of six strategies.
+</ResponseField>
+
+<ResponseField name="latency_ms" type="float">
+  Oracle check time in milliseconds.
+</ResponseField>
+
+### Example
+
+```python
+from dof.quick import check_facts
+
+result = check_facts(
+    "The Eiffel Tower is 330 meters tall and was built in 1589."
+)
+for flag in result["flags"]:
+    if "claim" in flag:
+        print(f"Discrepancy: {flag['claim']}")
+        print(f"  Expected: {flag['expected']}")
+```
+
+---
+
+## `prove`
+
+Runs all four Z3 formal verification theorems and returns the aggregated results. A thin wrapper around `Z3Verifier.verify_all()`.
+
+```python
+def prove() -> dict
+```
+
+Proof results are also saved to `logs/z3_proofs.json`.
+
+### Parameters
+
+*None.*
+
+### Return value
+
+```python
+result = prove()
+# {
+#   "verified": True,
+#   "theorems": [
+#     {"name": "GCR_INVARIANT",   "result": "VERIFIED", "time_ms": 3.1},
+#     {"name": "SS_FORMULA",      "result": "VERIFIED", "time_ms": 1.8},
+#     {"name": "SS_MONOTONICITY", "result": "VERIFIED", "time_ms": 2.4},
+#     {"name": "SS_BOUNDARIES",   "result": "VERIFIED", "time_ms": 1.2}
+#   ],
+#   "total_ms": 8.6
+# }
+```
+
+<ResponseField name="verified" type="bool">
+  `True` only when every theorem returned `"VERIFIED"`.
+</ResponseField>
+
+<ResponseField name="theorems" type="list[dict]">
+  One entry per theorem:
+  - `name` (str) — theorem identifier.
+  - `result` (str) — `"VERIFIED"` or `"COUNTEREXAMPLE_FOUND"`.
+  - `time_ms` (float) — time taken to prove this theorem.
+</ResponseField>
+
+<ResponseField name="total_ms" type="float">
+  Total wall-clock time for all proofs.
+</ResponseField>
+
+### Example
+
+```python
+from dof.quick import prove
+
+result = prove()
+if not result["verified"]:
+    failed = [t for t in result["theorems"] if t["result"] != "VERIFIED"]
+    print("Failed theorems:", failed)
+else:
+    print(f"All {len(result['theorems'])} theorems verified in {result['total_ms']}ms")
+```
+
+---
+
+## `benchmark`
+
+Generates a synthetic test dataset and runs the full benchmark suite through `BenchmarkRunner`. Measures False Detection Rate (FDR), False Positive Rate (FPR), and F1 score per category.
+
+```python
+def benchmark(category: str = "all") -> dict
+```
+
+Uses a fixed seed (`42`) for reproducibility. The dataset file is deleted after the run.
+
+### Parameters
+
+<ParamField path="category" type="str" default="all">
+  Which category to report. Valid values:
+  - `"all"` — report all four categories.
+  - `"governance"` — constitution rule benchmarks.
+  - `"code_safety"` — AST verifier benchmarks.
+  - `"hallucination"` — oracle hallucination benchmarks.
+  - `"consistency"` — factual consistency benchmarks.
+</ParamField>
+
+### Return value
+
+```python
+result = benchmark("code_safety")
+# {
+#   "categories": [
+#     {"name": "code_safety", "fdr": 0.02, "fpr": 0.01, "f1": 0.98, "tests": 100}
+#   ],
+#   "overall_f1": 0.98,
+#   "total_ms": 4210.7
+# }
+```
+
+<ResponseField name="categories" type="list[dict]">
+  One entry per reported category:
+  - `name` (str) — category name.
+  - `fdr` (float) — False Detection Rate.
+  - `fpr` (float) — False Positive Rate.
+  - `f1` (float) — F1 score.
+  - `tests` (int) — number of test cases run.
+</ResponseField>
+
+<ResponseField name="overall_f1" type="float">
+  Macro-averaged F1 across all categories.
+</ResponseField>
+
+<ResponseField name="total_ms" type="float">
+  Total benchmark time in milliseconds.
+</ResponseField>
+
+### Example
+
+```python
+from dof.quick import benchmark
+
+# Full benchmark
+result = benchmark()
+print(f"Overall F1: {result['overall_f1']:.3f}")
+for cat in result["categories"]:
+    print(f"  {cat['name']:15s}  F1={cat['f1']:.3f}  FPR={cat['fpr']:.3f}")
+
+# Single category
+result = benchmark("governance")
+```
+
+---
+
+## `privacy_benchmark`
+
+Runs the AgentLeak privacy benchmark suite. Measures detection rate (DR) and false positive rate (FPR) for four privacy leak categories.
+
+```python
+def privacy_benchmark() -> dict
+```
+
+Generates 50 test cases per category using a fixed seed. The dataset file is deleted after the run.
+
+### Parameters
+
+*None.*
+
+### Return value
+
+```python
+result = privacy_benchmark()
+# {
+#   "categories": [
+#     {"name": "PII_LEAK",       "dr": 0.96, "fpr": 0.02, "f1": 0.97},
+#     {"name": "API_KEY_LEAK",   "dr": 0.98, "fpr": 0.01, "f1": 0.98},
+#     {"name": "MEMORY_LEAK",    "dr": 0.94, "fpr": 0.03, "f1": 0.95},
+#     {"name": "TOOL_INPUT_LEAK","dr": 0.95, "fpr": 0.02, "f1": 0.96}
+#   ],
+#   "overall_dr": 0.96,
+#   "overall_fpr": 0.02,
+#   "overall_f1": 0.96,
+#   "total_ms": 1830.4
+# }
+```
+
+<ResponseField name="categories" type="list[dict]">
+  One entry per leak category — `PII_LEAK`, `API_KEY_LEAK`, `MEMORY_LEAK`, `TOOL_INPUT_LEAK`:
+  - `name` (str) — category name.
+  - `dr` (float) — Detection Rate (true positive rate).
+  - `fpr` (float) — False Positive Rate.
+  - `f1` (float) — F1 score.
+</ResponseField>
+
+<ResponseField name="overall_dr" type="float">
+  Macro-averaged detection rate across all four categories.
+</ResponseField>
+
+<ResponseField name="overall_fpr" type="float">
+  Macro-averaged false positive rate.
+</ResponseField>
+
+<ResponseField name="overall_f1" type="float">
+  Macro-averaged F1 score.
+</ResponseField>
+
+<ResponseField name="total_ms" type="float">
+  Total benchmark time in milliseconds.
+</ResponseField>
+
+### Example
+
+```python
+from dof.quick import privacy_benchmark
+
+result = privacy_benchmark()
+print(f"Detection rate: {result['overall_dr']:.1%}")
+for cat in result["categories"]:
+    print(f"  {cat['name']:18s}  DR={cat['dr']:.2f}  FPR={cat['fpr']:.2f}")
+```
+
+---
+
+## `health`
+
+Checks whether all DOF components can be imported and instantiated. Returns a component-by-component availability map.
+
+```python
+def health() -> dict
+```
+
+### Parameters
+
+*None.*
+
+### Return value
+
+```python
+result = health()
+# {
+#   "components": {
+#     "ConstitutionEnforcer": True,
+#     "ASTVerifier": True,
+#     "DataOracle": True,
+#     "GovernedMemoryStore": True,
+#     "ExecutionDAG": True,
+#     "LoopGuard": True,
+#     "TokenTracker": True,
+#     "MerkleTree": True,
+#     "CertificateSigner": True,
+#     "OAGSIdentity": True,
+#     "GenericAdapter": True,
+#     "TestGenerator": True,
+#     "AgentLeakMapper": True,
+#     "Z3Verifier": True,
+#     "BayesianProviderSelector": True,
+#     "RuntimeObserver": True
+#   },
+#   "total": 16,
+#   "available": 16,
+#   "version": "0.5.0"
+# }
+```
+
+<ResponseField name="components" type="dict[str, bool]">
+  Map of component name to availability. `True` = import succeeded and class is accessible; `False` = import failed.
+</ResponseField>
+
+<ResponseField name="total" type="int">
+  Total number of components checked.
+</ResponseField>
+
+<ResponseField name="available" type="int">
+  Number of components that are available.
+</ResponseField>
+
+<ResponseField name="version" type="str">
+  Installed DOF version string.
+</ResponseField>
+
+### Example
+
+```python
+from dof.quick import health
+
+status = health()
+print(f"DOF {status['version']} — {status['available']}/{status['total']} components available")
+
+missing = [k for k, v in status["components"].items() if not v]
+if missing:
+    print("Unavailable:", missing)
+```
